@@ -7,22 +7,49 @@
 
 > 与 UPilot 官方镜像无关，是按公开行为复刻的「只保留秒传这一条链路」的精简实现。
 
-当前版本 **v0.2.0**（2026-11-10）。推荐镜像：`samir2013dzh/upilot-mini:sha-b5e5622`。这一版的变化（只秒传加固、洗版、限流冷却、特别篇/多集/`PROPER`、跳过未下完文件、启动配置校验、等秒传文案等）见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本 **v0.3.0**：换成了 Rust 写的程序，配置、状态库、面板和接口都不变。变化见 [CHANGELOG.md](CHANGELOG.md)。
 
-> Rust 版正在试跑（镜像标签 `:rust`），配置和面板与这一版相同，用法见 [rust/README.md](rust/README.md)。
+> **还没有用真实 115 账号验证过。** 功能都与 Python 版逐项比对过，但用的是模拟的 115。
+> 升级后请先看一会儿日志；有问题随时能退回 Python 版，见下面的「从 0.2 升级」。
 
 ## 0. 直接拉镜像（不用自己构建）
 
 ```bash
-docker pull samir2013dzh/upilot-mini:sha-b5e5622      # 推荐：v0.2.0 已验证的构建，amd64 + arm64
-docker pull samir2013dzh/upilot-mini:latest           # 目前与上面相同；以后 main 有新构建才会变
-docker pull ghcr.io/samir2015dzh/upilot-mini:sha-b5e5622   # 备用：GHCR（私有包，需先 ghcr 登录）
+docker pull samir2013dzh/upilot-mini:latest           # amd64 + arm64
+docker pull ghcr.io/samir2015dzh/upilot-mini:latest   # 备用：GHCR（私有包，需先 ghcr 登录）
 ```
 
-镜像由本仓库的 GitHub Actions 在每次推送到 `main` 时自动构建（多架构）：**先跑 lint 和离线测试，
-全部通过才构建、推送**。每次推送除了 `:latest` 还有 `:<运行编号>` 和 `:sha-<提交前 7 位>` 两个固定标签。
-生产环境建议把 compose 里的镜像钉成 `:sha-b5e5622`（见下面的示例）；出问题再换成另一个 `sha-` 标签回滚。
-只改文档不会构建新镜像。源代码在 `https://github.com/samir2015dzh/upilot-mini`（公开仓库）。
+每次发布除了 `:latest` 还有固定标签 `:sha-<提交前 7 位>`，生产环境建议钉死它，出问题再换成另一个回滚。
+镜像由 GitHub Actions 构建（多架构），全部测试通过后**由人手动发布**，合并代码不会自动推。
+
+### 从 0.2（Python 版）升级
+
+1. 先停掉，再备份配置目录：
+
+   ```bash
+   docker compose down
+   ```
+
+   ```bash
+   sudo cp -a config config-0.2
+   ```
+
+2. 把 compose 里的镜像改成 `samir2013dzh/upilot-mini:latest`，其他都不用改，然后：
+
+   ```bash
+   docker compose pull && docker compose up -d --no-build
+   ```
+
+3. 看看日志有没有报错。洗版默认会把 115 上的旧版移进回收站，与 Python 版相同；
+   想先观察，升级前在设置里打开「洗版演练模式」。
+
+   ```bash
+   docker compose logs -f
+   ```
+
+- **退回 Python 版**：把镜像改成 `samir2013dzh/upilot-mini:sha-242a56e` 再启动，配置和状态库可以直接接着用。
+- 容器里的命令变了：`python /app/app/main.py login` 改成 `upilot-mini login`，`--dry-run` 和 `scan-once` 也一样。
+- 试过 `:rust` 镜像的，把那个试用容器删掉即可，这个标签不再更新。
 
 用镜像跑（不本地构建）：
 
@@ -69,7 +96,7 @@ docker compose logs -f
 
 ```bash
 docker compose run --rm upilot-mini login                      # 槽位取 config.yaml 的 p115.app
-docker compose exec upilot-mini python /app/app/main.py login  # 在运行中的容器里做
+docker compose exec upilot-mini upilot-mini login              # 在运行中的容器里做
 ```
 
 终端里出二维码，用 115 App 扫；成功后 cookie 写入 `/config/config.yaml`，然后 `docker compose restart`。
@@ -305,6 +332,7 @@ setfacl -R -d -m u:1000:rwx /data/media     # 默认 ACL，新下载的文件也
 - **多部剧放同一文件夹**：默认要求剧名也有共同词，`Alpha S01E01` 不会顶掉 `Beta S01E01`。要改的话用 `upload.cleanup_title_match`（`auto` / `ignore` / `same`）。
 - **想先看看会删什么**：打开 `upload.cleanup_dry_run`，只写日志和面板提示，不真删。
 - **安全带**：一次要删的旧版本超过 `upload.cleanup_max_delete`（默认 3）就整体跳过；新版还没传成功时，旧版不会被删光；认不出季集的文件一律不碰。
+- **同一个目录一次只清一处**：上传后的清理和定时巡检会排队，已经删掉的不再参与比较，不会把同一集的两份都删掉。
 - 每次替换都会在日志里留一行，面板概览也会显示最近 5 次。
 
 删的只是 115 上的文件，symedia 之前给旧版建好的 strm 不会自动消失，等它自己扫到差异再处理。
@@ -380,7 +408,7 @@ location / {
 ## 6. 离线自检（不需要 cookie）
 
 ```bash
-docker compose run --rm upilot-mini python /app/app/main.py --dry-run
+docker compose run --rm upilot-mini --dry-run
 ```
 
 `--dry-run` 用内置的假客户端模拟 115（目录创建返回假 cid、秒传前 N 次未命中然后命中），
@@ -391,7 +419,7 @@ docker compose run --rm upilot-mini python /app/app/main.py --dry-run
 只想扫一遍目录看会传什么：
 
 ```bash
-docker compose run --rm upilot-mini python /app/app/main.py scan-once
+docker compose run --rm upilot-mini scan-once
 ```
 
 ## 7. 目录结构
@@ -424,18 +452,17 @@ docker compose run --rm upilot-mini python /app/app/main.py scan-once
 - **想重新传某个文件**：删库里那行（`sqlite3 /config/state.db "delete from files where path like '%xxx%'"`），下一轮扫描会重新入队。
 - **权限**：容器以 uid 1000 运行；挂载目录只读即可，`/config` 需要可写。
 
-## 9. 本地（不进容器）跑测试
+## 9. 开发
+
+程序在 `rust/`，编译、测试和发布的方法见 [rust/README.md](rust/README.md)。
+
+`app/` 是原来的 Python 版。它不再发布镜像，留着当标准答案：Rust 版的测试会用同样的输入跑两版，结果必须一致。
+它自己的测试：
 
 ```bash
 pip install PyYAML ruff                # 离线测试只需要 PyYAML（115 客户端全部用替身）；Python >= 3.12
 ruff check app                         # 与 CI 同一套规则（ruff.toml：F + B）
-python tests/test_flow.py              # 80 个离线用例，约 50 秒；CI 在构建镜像之前跑同一套
-```
-
-要装完整运行依赖（真跑服务）：
-
-```bash
-pip install -r requirements.txt -c constraints.txt   # constraints.txt 锁死全部子依赖
+python tests/test_flow.py              # 90 个离线用例，约 50 秒
 ```
 
 ## 许可证

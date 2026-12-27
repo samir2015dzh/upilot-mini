@@ -40,6 +40,8 @@ pub trait Cloud: Send + Sync {
     fn rapid(&self, path: &str, size: i64, sha1: &str, dir_id: i64) -> Result<Rapid>;
     /// 真的把文件传上去，返回它在云端的标识。只有「秒传优先，超时后普通上传」模式才会走到。
     fn upload(&self, rec: &Record, sha1: &str, dir_id: i64) -> Result<String>;
+    /// 把一个文件移进 115 回收站（可以恢复）。115 要求不能并发，由调用方保证。
+    fn trash(&self, file_id: &str) -> Result<()>;
 }
 
 pub fn base_name(path: &str) -> &str {
@@ -323,6 +325,20 @@ impl Cloud for P115 {
     fn upload(&self, rec: &Record, sha1: &str, dir_id: i64) -> Result<String> {
         self.multipart(rec, sha1, dir_id)
     }
+
+    fn trash(&self, file_id: &str) -> Result<()> {
+        // 115 把逗号当分隔符，0 是根目录：不是单个文件的 id 绝不能发出去
+        if !file_id.bytes().all(|b| b.is_ascii_digit()) || matches!(file_id, "" | "0") {
+            return Err(Error::Other(format!("文件 id 不对：{file_id:?}")));
+        }
+        self.with_retry("移进回收站", || {
+            let resp = check(self.client.trash(file_id)?)?;
+            match resp.dig("state") {
+                Some(v) if v.truthy() => Ok(()),
+                _ => Err(Error::Other(format!("115 没有确认：{resp}"))),
+            }
+        })
+    }
 }
 
 /// 不联网，假装前两次没命中、第三次命中，用来看扫描、目录映射和重试是否正常。
@@ -410,5 +426,31 @@ impl Cloud for Simulated {
         let (n, mb) = (size.div_ceil(part).max(1), part >> 20);
         info!(target: LOG, "[dry-run] 分块上传 {name}：{n} 块 × {mb}MB → pid={dir_id}");
         Ok(self.add_file(name, rec.size, dir_id))
+    }
+
+    fn trash(&self, file_id: &str) -> Result<()> {
+        info!(target: LOG, "[dry-run] fs_delete({file_id}) → 移入 115 回收站");
+        let mut files = self.files.lock().unwrap();
+        files.retain(|(_, e)| e.fid.as_deref() != Some(file_id));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 115 把逗号当分隔符，0 是根目录：这种 id 不能发出去。
+    #[test]
+    fn only_a_single_file_id_can_be_trashed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("s.db").to_str().unwrap()).unwrap());
+        let client = Client::new("UID=1_A_1").with_gateway("http://127.0.0.1:1");
+        let cloud = P115::new(client, store, &UploadSettings::default());
+        for id in ["", "0", "1,2", " 1", "abc"] {
+            let e = cloud.trash(id).unwrap_err();
+            assert!(!e.is_unreachable(), "{id:?} 发出去了：{e}");
+        }
+        assert!(cloud.trash("12").unwrap_err().is_unreachable());
     }
 }

@@ -76,8 +76,8 @@ fn dry_run_touches_neither_files_nor_the_real_database() {
     );
     assert!(dir.join("src/a.mkv").exists(), "dry-run 删了真文件：{log}");
     assert!(
-        log.contains("本该移入回收站：剧 S01E01"),
-        "没演练到洗版：{log}"
+        log.contains("已把旧版 剧 S01E01.mkv 移入 115 回收站"),
+        "没走到洗版：{log}"
     );
     assert_eq!(fs::read(dir.join("state.db")).unwrap(), before);
     assert!(!dir.join("state.db.bak").exists());

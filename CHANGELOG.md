@@ -1,25 +1,21 @@
 # 更新说明
 
-当前推荐镜像：`samir2013dzh/upilot-mini:sha-b5e5622`（本版本 **v0.2.0**）。
-仓库里还没有更早的版本标签，这一版从 v0.2.0 起记。
+推荐镜像：`samir2013dzh/upilot-mini:latest`。要固定版本，用发布时的 `sha-<提交前 7 位>` 标签。
 
-拉镜像：
+## v0.3.0
 
-```bash
-docker pull samir2013dzh/upilot-mini:sha-b5e5622
-```
+### 换成 Rust 版
 
-`:latest` 目前也指向同一构建。之后 `main` 上若有新的构建，`:latest` 会变；生产环境建议钉死 `sha-b5e5622`。
-
-## 未发布
-
-### 开发（不影响现有镜像）
-
-- 开始移植 Rust 版（`rust/`），完成五个阶段：配置、状态库、扫描、集数识别；秒传、重试、限流和登录失效处理、`--dry-run`；洗版清理和同集巡检（只演练，不会删除云端文件）；网页面板；扫码登录、通知和普通上传。还没有用真实账号跑过，`:latest` 仍是 Python 版。
-- Rust 版有了单独的试跑镜像（标签 `:rust`），只能手动发布；用法见 `rust/README.md` 的「试用」。
+- `:latest` 从这一版起是 Rust 写的程序。配置文件、状态库、面板和接口都不变，镜像里不再需要 Python。升级和退回的方法见 [README](README.md#从-02python-版升级)，Python 版最后的镜像是 `sha-242a56e`。
+- 每项功能都用同样的输入与 Python 版比对过，但 115 是模拟的，**还没有用真实账号验证过**。
+- 洗版会真的把 115 上的旧版移进回收站（可以恢复），与 Python 版相同。想先观察，打开 `upload.cleanup_dry_run`。
+- 修复同一集的两份可能都被删掉：上传后的清理和定时巡检同时处理一个目录、判断又不同时，可能各删一份。现在两者排队，已经删掉的不再参与比较。
+- 断网或 115 服务器出错时，文件只推迟、不计次数，恢复后自动继续；原来连续几次就会标成「错误」。
+- 容器里的命令从 `python /app/app/main.py …` 改成 `upilot-mini …`。
+- 发布改为手动：合并代码不会自动推镜像。
+- 其他细小的不同列在 `rust/tests/` 各个比对脚本的 `KNOWN_DIFFERENCES` 里。
 - 本仓库采用 GPLv3 许可证。
-- 每周用最新版 p115 生成加密、签名和错误码数据让 Rust 版核对，不一致就开 issue。
-- 每周自动对比上游 p115：我们用到的函数有变化就开 issue 附上差异，由人确认，不自动改代码。
+- 每周自动对比上游 p115，并用最新版生成加密、签名和错误码数据让程序核对；有变化就开 issue，由人确认，不自动改代码。
 
 ### 稳定性与安全
 
@@ -27,7 +23,7 @@ docker pull samir2013dzh/upilot-mini:sha-b5e5622
 - **修复 `--dry-run` 会删除真实文件**：开着 `delete_after_upload` 时，模拟的「秒传命中」会把本地源文件真的删掉，而文件并没有上传。同时它把模拟结果写进了真正的状态库，那些文件会被当成「已上传」而不再处理。现在自检只在状态库的临时副本上运行，不删文件、不发通知。以前用真实配置跑过自检的，可以这样列出被误标的文件（只读），再到面板里对它们点「重新排队」：
 
   ```bash
-  docker compose exec upilot-mini python -c "import sqlite3; [print(*r) for r in sqlite3.connect('/config/state.db').execute(\"SELECT CASE source_deleted WHEN 1 THEN '本地文件已被删' ELSE '本地文件还在' END, path FROM files WHERE file_id LIKE 'stub%'\")]"
+  docker run --rm -v ./config:/config --entrypoint python samir2013dzh/upilot-mini:sha-242a56e -c "import sqlite3; [print(*r) for r in sqlite3.connect('/config/state.db').execute(\"SELECT CASE source_deleted WHEN 1 THEN '本地文件已被删' ELSE '本地文件还在' END, path FROM files WHERE file_id LIKE 'stub%'\")]"
   ```
 
 - 修复普通上传（`rapid_then_upload`）的初始化走错接口：原来会去调需要授权头的开放接口，现在与秒传用同一个账号接口。默认的「仅秒传」不受影响。

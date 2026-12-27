@@ -242,7 +242,7 @@ impl Panel {
             }
             "/api/sweep" => {
                 self.control.order(|s| s.sweep_now = true);
-                let message = "已开始同集核对（Rust 版目前只演练，结果只记录，不会删除）";
+                let message = "已开始同集核对，云端每集仅保留最新版";
                 ok(json!({"ok": true, "action": "sweep", "message": message}))
             }
             "/api/retry-now" => {

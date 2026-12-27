@@ -1,7 +1,7 @@
-//! 洗版：云端同一集有好几份时，判断哪份最新、哪些是旧版。对应 `app/p115.py` 的
-//! `cleanup_episode_newest` 和 `app/uploader.py` 的同集巡检。
+//! 洗版：云端同一集有好几份时只留最新的，旧版移进 115 回收站（可以恢复）。对应 `app/p115.py`
+//! 的 `cleanup_episode_newest` 和 `app/uploader.py` 的同集巡检。
 //!
-//! **目前只演练**：把本该清掉的旧版记到日志和状态库里，程序里没有任何删除云端文件的代码。
+//! 分不清哪份最新、旧版多得不正常时都不动手。开着 `upload.cleanup_dry_run` 就只记录、不删除。
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
@@ -29,7 +29,7 @@ const SINCE_SLACK: f64 = 60.0;
 const DEPTH: usize = 3;
 
 /// 云端目录里的一项。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Entry {
     pub name: String,
     /// 文件自己的 id；文件夹没有
@@ -211,8 +211,15 @@ fn rank(
 #[derive(Debug, PartialEq)]
 pub struct Plan {
     pub kept: String,
-    pub removed: Vec<String>,
+    pub removed: Vec<Entry>,
     pub basis: &'static str,
+}
+
+impl Plan {
+    /// 要清掉的文件名
+    pub fn names(&self) -> Vec<String> {
+        self.removed.iter().map(|e| e.name.clone()).collect()
+    }
 }
 
 /// 同一集的多份里该清掉哪些。`uploaded` 是刚传上去那份的标识（巡检时为空）。
@@ -240,7 +247,7 @@ fn plan(
         if *r == top {
             kept = e.name.clone();
         } else {
-            removed.push(e.name.clone());
+            removed.push((*e).clone());
         }
     }
     if max_delete > 0 && removed.len() as i64 > max_delete {
@@ -340,6 +347,7 @@ impl Uploader {
             return Ok(());
         }
         let name = base_name(path);
+        let mut trashed = self.trashed.lock().unwrap();
         let outcome = if parse_episode(name).is_none() {
             Err(UNKNOWN_EPISODE.into())
         } else {
@@ -350,7 +358,7 @@ impl Uploader {
                     return Ok(());
                 }
             };
-            let files: Vec<_> = entries.into_iter().filter(|e| e.fid.is_some()).collect();
+            let files = files_left(entries, &trashed);
             let (max, mode) = (cfg.cleanup_max, cfg.title_match);
             after_upload(&files, name, file_id, max, mode, || {
                 local_times(&self.store)
@@ -359,25 +367,68 @@ impl Uploader {
         let tail = match outcome {
             Ok(None) => return Ok(()),
             Ok(Some(plan)) => {
-                self.record(dir, &plan)?;
-                format!("｜洗版（仅记录）本该清：{}", plan.removed.join("、"))
+                let names = plan.names().join("、");
+                match self.carry_out(dir, &plan, cloud, &mut trashed)? {
+                    None => format!("｜洗版（仅记录）本该清：{names}"),
+                    Some(done) if done.is_empty() => "｜洗版清理：清掉 0 个同集旧版本".into(),
+                    Some(done) => {
+                        let (n, names) = (done.len(), done.join("、"));
+                        format!("｜云端同集旧版本已清 {n} 个：{names}")
+                    }
+                }
             }
             Err(note) => {
                 info!(target: LOG, "洗版：{name} —— {note}");
                 format!("｜洗版清理：{note}")
             }
         };
+        drop(trashed);
         let old = self.store.get(path)?.map(|r| r.message).unwrap_or_default();
         self.store.set(path, &[("message", &(old + &tail))])?;
         Ok(())
     }
 
-    fn record(&self, dir: &str, plan: &Plan) -> Result<()> {
-        info!(target: LOG, "洗版【仅记录，未删除】：{} 是最新（{}），本该移入回收站：{}",
-              plan.kept, plan.basis, plan.removed.join("、"));
-        Ok(self
-            .store
-            .add_replacement(dir, &plan.kept, &plan.removed, plan.basis, true)?)
+    /// 照计划把旧版移进回收站，返回清掉的文件名；演练模式只记录，返回 None。
+    /// 有一个没删掉不影响别的；登录失效、断网或限流时剩下的就不试了。
+    fn carry_out(
+        &self,
+        dir: &str,
+        plan: &Plan,
+        cloud: &dyn Cloud,
+        trashed: &mut HashSet<String>,
+    ) -> Result<Option<Vec<String>>> {
+        let Plan { kept, basis, .. } = plan;
+        if self.cfg().cleanup_dry {
+            let names = plan.names();
+            info!(target: LOG, "洗版【仅记录，未删除】：{kept} 是最新（{basis}），本该移入回收站：{}", names.join("、"));
+            self.store.add_replacement(dir, kept, &names, basis, true)?;
+            return Ok(None);
+        }
+        let mut done = Vec::new();
+        for old in &plan.removed {
+            let (name, fid) = (&old.name, old.fid.as_deref().unwrap_or_default());
+            match cloud.trash(fid) {
+                Ok(()) => {
+                    info!(target: LOG, "洗版替换：保留 {kept}，已把旧版 {name} 移入 115 回收站（判据：{basis}）");
+                    trashed.insert(fid.into());
+                    done.push(name.clone());
+                }
+                Err(e) => {
+                    warn!(target: LOG, "洗版：旧版 {name} 没删掉（不影响上传）：{e}");
+                    if e.is_rate_limited() {
+                        self.on_rate_limited("", &e)?;
+                        break;
+                    }
+                    if e.is_auth() || e.is_unreachable() {
+                        break;
+                    }
+                }
+            }
+        }
+        if !done.is_empty() {
+            self.store.add_replacement(dir, kept, &done, basis, false)?;
+        }
+        Ok(Some(done))
     }
 
     /// 在后台核对云端有没有同集多份。上一次还没跑完就跳过，返回 false。
@@ -447,6 +498,7 @@ impl Uploader {
                     warn!(target: LOG, "同集巡检：115 正在限制访问，其余目录等下次再扫");
                     return Ok(scanned);
                 }
+                let mut trashed = self.trashed.lock().unwrap();
                 let entries = match cloud.list(id) {
                     Ok(l) => l,
                     Err(e) if e.is_rate_limited() => {
@@ -461,22 +513,35 @@ impl Uploader {
                     }
                 };
                 scanned += 1;
-                self.sweep_dir(root, &entries)?;
                 if level < depth {
                     let dirs = entries.iter().rev().filter_map(|e| e.dir_id);
                     todo.extend(dirs.map(|d| (d, level + 1)));
                 }
+                self.sweep_dir(root, entries, cloud, &mut trashed)?;
             }
         }
         Ok(scanned)
     }
 
-    fn sweep_dir(&self, root: &str, entries: &[Entry]) -> Result<()> {
+    fn sweep_dir(
+        &self,
+        root: &str,
+        entries: Vec<Entry>,
+        cloud: &dyn Cloud,
+        trashed: &mut HashSet<String>,
+    ) -> Result<()> {
         let cfg = self.cfg();
         let (max, mode) = (cfg.cleanup_max, cfg.title_match);
-        for (key, n, outcome) in duplicates(entries, max, mode, || local_times(&self.store)) {
+        let files = files_left(entries, trashed);
+        for (key, n, outcome) in duplicates(&files, max, mode, || local_times(&self.store)) {
+            // 巡检要跑一阵子，中途可能停止程序、在面板上关掉洗版，或者被限流
+            if self.shared().stopping || !self.cfg().cleanup || self.cooling_down() {
+                break;
+            }
             match outcome {
-                Ok(plan) => self.record(root, &plan)?,
+                Ok(plan) => {
+                    self.carry_out(root, &plan, cloud, trashed)?;
+                }
                 Err(note) => {
                     info!(target: LOG, "同集巡检：{key}（目录 {root}）有 {n} 条同集文件：{note}");
                 }
@@ -484,6 +549,12 @@ impl Uploader {
         }
         Ok(())
     }
+}
+
+/// 只留文件，去掉已经移进回收站的：115 的列表可能晚一步，把它们当成还在会误删剩下的那份。
+fn files_left(entries: Vec<Entry>, trashed: &HashSet<String>) -> Vec<Entry> {
+    let left = |e: &Entry| e.fid.as_ref().is_some_and(|id| !trashed.contains(id));
+    entries.into_iter().filter(left).collect()
 }
 
 /// 列目录时用来判断「服务器反复返回同一批」和去重。
@@ -523,10 +594,13 @@ mod tests {
     use std::sync::Mutex;
 
     type Listing = Box<dyn Fn(i64) -> Result<Vec<Entry>> + Send + Sync>;
+    type Trashing = Box<dyn Fn(&str) -> Result<()> + Send + Sync>;
 
     struct Fake {
         listing: Listing,
         asked: Mutex<Vec<i64>>,
+        trashing: Trashing,
+        trashed: Mutex<Vec<String>>,
     }
 
     impl Cloud for Fake {
@@ -547,12 +621,25 @@ mod tests {
         fn upload(&self, _: &Record, _: &str, _: i64) -> Result<String> {
             unreachable!()
         }
+        fn trash(&self, id: &str) -> Result<()> {
+            self.trashed.lock().unwrap().push(id.into());
+            (self.trashing)(id)
+        }
     }
 
     fn fake(listing: impl Fn(i64) -> Result<Vec<Entry>> + Send + Sync + 'static) -> Arc<Fake> {
+        fake_trash(listing, |_| Ok(()))
+    }
+
+    fn fake_trash(
+        listing: impl Fn(i64) -> Result<Vec<Entry>> + Send + Sync + 'static,
+        trashing: impl Fn(&str) -> Result<()> + Send + Sync + 'static,
+    ) -> Arc<Fake> {
         Arc::new(Fake {
             listing: Box::new(listing),
             asked: Mutex::default(),
+            trashing: Box::new(trashing),
+            trashed: Mutex::default(),
         })
     }
 
@@ -660,25 +747,145 @@ mod tests {
         assert!(run(fake(|_| Ok(Vec::new()))).is_empty());
     }
 
+    /// 往库里加一个已经传完的文件。
+    fn uploaded(up: &Uploader, path: &str, mtime: f64, file_id: &str) {
+        let new = FileStat {
+            path: path.into(),
+            size: 1,
+            mtime,
+            ino: None,
+        };
+        let batch = ScanBatch {
+            new_files: vec![new],
+            ..Default::default()
+        };
+        up.store.apply_scan(&batch).unwrap();
+        let fields: [(&str, &dyn rusqlite::ToSql); 3] = [
+            ("status", &"已上传"),
+            ("message", &"命中"),
+            ("file_id", &file_id),
+        ];
+        up.store.set(path, &fields).unwrap();
+    }
+
+    /// 洗版记录：(留下的, 清掉的, 是不是只记录)
+    fn replacements(up: &Uploader) -> Vec<(String, String, bool)> {
+        let db = up.store.db();
+        let mut q = db
+            .prepare("SELECT kept, removed, dry FROM replacements ORDER BY id")
+            .unwrap();
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)));
+        rows.unwrap().map(std::result::Result::unwrap).collect()
+    }
+
+    fn three_versions(_: i64) -> Result<Vec<Entry>> {
+        let mut folder = file("剧 S01E01.mkv", 9.0);
+        (folder.fid, folder.dir_id) = (None, Some(77));
+        Ok(vec![
+            folder,
+            file("剧 S01E01.a.mkv", 1.0),
+            file("剧 S01E01.b.mkv", 3.0),
+            file("剧 S01E01.c.mkv", 2.0),
+            file("剧 S01E02.mkv", 1.0),
+        ])
+    }
+
+    #[test]
+    fn dry_run_deletes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = uploader(&dir);
+        let cfg = UploadSettings {
+            cleanup_dry: true,
+            ..(*up.cfg()).clone()
+        };
+        up.configure(cfg);
+        let cloud = fake(three_versions);
+        up.sweep(&*cloud, Some(0.0)).unwrap();
+        let path = "/src/1/剧 S01E01.b.mkv";
+        uploaded(&up, path, 1.0, "剧 S01E01.b.mkv");
+        up.clean_after_upload(path, "/T/1", 1, "剧 S01E01.b.mkv", &*cloud)
+            .unwrap();
+        assert!(cloud.trashed.lock().unwrap().is_empty());
+        let rows = replacements(&up);
+        assert_eq!(rows.len(), 4);
+        assert!(rows.iter().all(|r| r.2));
+        let message = up.store.get(path).unwrap().unwrap().message;
+        assert!(message.contains("仅记录"), "{message}");
+    }
+
+    /// 没删掉的不能记成已删；一个失败不影响下一个，但登录失效、断网、限流时要停手。
+    #[test]
+    fn failed_deletion_is_not_recorded() {
+        let cases: [(fn() -> Error, usize); 4] = [
+            (|| Error::Other("不行".into()), 2),
+            (|| refused(99, 137), 1),
+            (|| Error::Network("断了".into()), 1),
+            (|| refused(590075, 16), 1),
+        ];
+        for (error, tried) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let up = uploader(&dir);
+            let cloud = fake_trash(three_versions, move |id| match id {
+                "剧 S01E01.a.mkv" => Err(error()),
+                _ => Ok(()),
+            });
+            let path = "/src/1/剧 S01E01.b.mkv";
+            uploaded(&up, path, 1.0, "b");
+            up.clean_after_upload(path, "/T/1", 1, "b", &*cloud)
+                .unwrap();
+            assert_eq!(cloud.trashed.lock().unwrap().len(), tried);
+            let removed: Vec<_> = replacements(&up).into_iter().map(|r| r.1).collect();
+            let want: &[&str] = &["[\"剧 S01E01.c.mkv\"]"];
+            assert_eq!(removed, &want[..tried - 1]);
+            let rec = up.store.get(path).unwrap().unwrap();
+            assert_eq!(rec.status, "已上传");
+        }
+    }
+
+    /// 巡检按云端时间删了 old，上传后的清理按本地时间认为 new 才是旧的：不能把两份都删掉，
+    /// 哪怕 115 的列表里还看得到已经删掉的那份。
+    #[test]
+    fn the_last_copy_is_never_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = uploader(&dir);
+        let (old, new) = ("剧 S01E01.old.mkv", "剧 S01E01.new.mkv");
+        let cloud = fake(move |id| match id {
+            1 => Ok(vec![file(old, 1.0), file(new, 2.0)]),
+            _ => Ok(Vec::new()),
+        });
+        up.sweep(&*cloud, None).unwrap();
+        uploaded(&up, "/src/1/剧 S01E01.old.mkv", 200.0, old);
+        uploaded(&up, "/src/1/剧 S01E01.new.mkv", 100.0, new);
+        up.clean_after_upload("/src/1/剧 S01E01.new.mkv", "/T/1", 1, new, &*cloud)
+            .unwrap();
+        assert_eq!(*cloud.trashed.lock().unwrap(), [old]);
+    }
+
+    #[test]
+    fn switching_cleanup_off_stops_a_running_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let up = uploader(&dir);
+        let other = up.clone();
+        let cloud = fake(move |id| {
+            if id == 2 {
+                other.configure(UploadSettings::default());
+            }
+            let mut entries = three_versions(id)?;
+            for fid in entries.iter_mut().filter_map(|e| e.fid.as_mut()) {
+                fid.push_str(&id.to_string());
+            }
+            Ok(entries)
+        });
+        up.sweep(&*cloud, Some(0.0)).unwrap();
+        assert_eq!(cloud.trashed.lock().unwrap().len(), 2, "只该清第一个目录");
+    }
+
     #[test]
     fn failed_listing_keeps_the_upload_result() {
         let dir = tempfile::tempdir().unwrap();
         let up = uploader(&dir);
         let path = "/src/1/剧 S01E01.mkv";
-        up.store
-            .apply_scan(&ScanBatch {
-                new_files: vec![FileStat {
-                    path: path.into(),
-                    size: 1,
-                    mtime: 1.0,
-                    ino: None,
-                }],
-                ..Default::default()
-            })
-            .unwrap();
-        up.store
-            .set(path, &[("status", &"已上传"), ("message", &"命中")])
-            .unwrap();
+        uploaded(&up, path, 1.0, "pc");
         let cloud = fake(|_| Err(refused(20001, 22)));
         up.clean_after_upload(path, "/T/1", 1, "pc", &*cloud)
             .unwrap();

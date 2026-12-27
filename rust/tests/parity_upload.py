@@ -44,7 +44,9 @@ KNOWN_DIFFERENCES = """
   Rust 只推迟这个文件，不计数，网络恢复后自动继续。
 - 请求有超时（连接 15 秒，整个请求 60 秒）；Python 没有设。
 - 带引号写的 delete_after_upload: "false"：Python 当成开，Rust 当成关。
-- 洗版：Rust 目前只演练，没有删除云端文件的代码。列目录被拒绝时 Rust 会记警告，Python 上传后的清理会当成空目录；
+- 洗版：列目录被拒绝时 Rust 会记警告，Python 上传后的清理会当成空目录；
+  两处同时清理一个目录时 Rust 会排队，已删的不再参与判断，免得同一集的两份都被删掉；
+  删除时 115 忙、断网会原地重试，登录失效、断网或限流就停手，Python 每个只试一次、逐个试完；
   巡检时登录失效或断网，Rust 立刻停下、下次重来，Python 会把剩下的目录逐个试完并当成已查过。
 - userkey：Python 存在主目录的缓存文件里，Rust 每次启动向 115 取一次。
 - 服务器用 Set-Cookie 发来的 cookie：Python 会带上，Rust 不带。
@@ -248,7 +250,7 @@ class Fake115:
         path, _, query = h.path.partition("?")
         seen = {k: h.headers.get(k) for k in ("cookie", "user-agent", "referer", "content-type")}
         if path != "/4.0/initupload.php":
-            self.others.append((h.command, host, h.path, tuple(seen.items())))
+            self.others.append((h.command, host, h.path, tuple(seen.items()), body))
             if path in self.overrides:
                 return self.overrides[path]
             if path == "/files/uploadinfo":
@@ -266,6 +268,11 @@ class Fake115:
                     return fail(20001, "参数错误")
                 page = rows[at:at + int(q["limit"])]
                 return 200, json.dumps({"state": True, "count": len(rows), "data": page}).encode()
+            if path == "/rb/delete":
+                fid = dict(urllib.parse.parse_qsl(body.decode()))["fid"]
+                for rows in self.cloud.values():
+                    rows[:] = [r for r in rows if r.get("fid") != fid]
+                return 200, b'{"state":true,"error":"","errno":""}'
             return 404, b""
 
         form = dict(urllib.parse.parse_qsl(self.open_request(body).decode()))
@@ -374,6 +381,9 @@ def always(reply):
 SCENARIOS = {
     "各种应答": (normal, {}, "upload.delete_after_upload"),
     "洗版": (lambda name, n, form: ok(status=2, pickcode=f"pc{len(name)}"), {}, "upload.delete_after_upload"),
+    "洗版（仅记录）": (lambda name, n, form: ok(status=2, pickcode=f"pc{len(name)}"), {}, ""),
+    "洗版（删不掉）": (lambda name, n, form: ok(status=2, pickcode=f"pc{len(name)}"),
+                {"/rb/delete": fail(20001, "参数错误")}, ""),
     "登录失效": (always(fail(99, "请重新登录")), {}, ""),
     "登录失效（建目录时）": (normal, {"/files/get_path_id": fail(990001, "登录超时")}, ""),
     "登录失效（取 userkey 时）": (normal, {"/files/uploadinfo": fail(99, "请重新登录")}, ""),
@@ -467,7 +477,7 @@ def play(run: Run, lang: str, name: str, tmp: Path) -> dict:
     net = Fake115(reply, overrides)
     home = tmp / f"{lang}-{list(SCENARIOS).index(name)}"
     src = home / "src"
-    replace = name == "洗版"
+    replace = name.startswith("洗版")
     files = {f"{'动画 A+B/S01' if i % 2 else '剧'}/{f}": data for i, (f, data) in enumerate(CONTENT.items())
              if i < 4 or reply is normal and not overrides}
     if replace:
@@ -486,7 +496,7 @@ paths: {{source: {src}, target_root: /T, map: [{{from: 动画 A+B, to: /动画 &
 state: {{db: {home}/state.db}}
 scan: {{interval_seconds: 2, stable_rounds: 1}}
 upload: {{concurrency: 1, init_min_interval: 0, transient_retries: 1, cleanup_previous_versions: {json.dumps(replace)},
-          cleanup_dry_run: true, delete_after_upload: {'true' if delete else 'false'}}}
+          cleanup_dry_run: {json.dumps(name == '洗版（仅记录）')}, delete_after_upload: {'true' if delete else 'false'}}}
 retry: {{interval_seconds: 1, max_count: 2, long_interval_seconds: 1200, long_backoff: [[0, 1800]]}}
 http: {{enabled: false}}
 """, encoding="utf-8")
@@ -527,8 +537,10 @@ def check_flow(run: Run, tmp: Path) -> None:
         parts = ("others", "cids", "left", "replaced")
         run.check(f"{name}：其他请求、目录缓存、留在本地的文件、洗版记录", ["请求", "缓存", "文件", "洗版"],
                   [py[k] for k in parts], [rs[k] for k in parts])
-    replaced = out["rs", "洗版"]["replaced"]
-    assert len(replaced) == 4 and not any("delete" in r[2] for r in out["rs", "洗版"]["others"]), replaced
+    # (洗版记录, 其中标着仅记录的, 删除请求)
+    counts = {n: (len(r["replaced"]), sum(x[-1] for x in r["replaced"]), sum("/rb/delete" in x[2] for x in r["others"]))
+              for (lang, n), r in out.items() if lang == "rs" and n.startswith("洗版")}
+    assert counts == {"洗版": (4, 0, 5), "洗版（仅记录）": (4, 4, 0), "洗版（删不掉）": (0, 0, 5)}, counts
     first = out["rs", "各种应答"]
     status = {k.rsplit("/", 1)[-1]: r["status"] for k, r in first["rows"].items()}
     assert status["要校验.mkv"] == status["第二次命中.mkv"] == "已上传" and status["忙.mkv"] == "待重试", status

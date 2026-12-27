@@ -202,7 +202,6 @@ fn add_note(cfg: &Config, key: &str, item: &mut JsonMap<String, Json>) {
             item.insert("inactive".into(), true.into());
             "当前为「仅秒传」模式，此项不生效"
         }
-        "upload.cleanup_previous_versions" => "Rust 版目前只演练：记下本该清掉哪些，不会真的删除",
         "notify.on" if rapid_only && cfg.text(key) == "uploaded" => {
             "「仅秒传」模式不会普通上传，选此项将收不到通知"
         }

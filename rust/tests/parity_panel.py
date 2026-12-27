@@ -36,15 +36,12 @@ import store as storemod
 import webui
 
 KNOWN_DIFFERENCES = """
-- 设置页的「清理旧版」下面多一句说明，核对同集的提示也写明只演练。
 - 带引号的 "false"：Python 设置页显示成开，Rust 显示成关（Rust 也确实按关处理）。
 - 请求体上限 1 MB，超过时明确回 413；Python 是 4 MB，超过时当成空请求体。
 - 写不了配置文件时 Rust 返回错误、内存里的设置也不变；Python 直接断开，但内存里已经改了。
 """
-NOTES = ("upload.cleanup_previous_versions",)
 # 比对时存过假 cookie，Rust 版会当真去连 115，所以一律改投到本机没人听的端口
 NOWHERE = "http://127.0.0.1:9"
-SWEEP_TEXT = "已开始同集核对（Rust 版目前只演练，结果只记录，不会删除）"
 
 
 # ---------------- 写 YAML ----------------
@@ -195,12 +192,10 @@ def tidy(o, lang: str):
     if isinstance(o, list):
         return [tidy(x, lang) for x in o]
     if not isinstance(o, dict):
-        return SWEEP_TEXT if o == "已开始同集核对，云端每集仅保留最新版" else o
+        return o
     o = {k: tidy(v, lang) for k, v in o.items() if k not in ("server_time", "scan_rounds", "last_scan")}
     if isinstance(o.get("updated_at"), float) and abs(o["updated_at"] - time.time()) < 300:
         o["updated_at"] = "刚才"
-    if o.get("key") in NOTES:
-        o.pop("note", None)
     return o
 
 

@@ -131,6 +131,18 @@ impl Client {
         check(parse_json(&self.get(WEB_API, &url)?)?)
     }
 
+    /// 把一个文件移进回收站，返回原始应答（可能是 `state: false`）。
+    pub fn trash(&self, file_id: &str) -> Result<Value> {
+        let req = self
+            .request("POST", &format!("{WEB_API}/rb/delete"))
+            .header("cookie", &self.cookie)
+            .header("referer", WEB_API)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(format!("fid={}", quote(file_id)))
+            .map_err(|e| Error::Other(e.to_string()))?;
+        parse_json(&read_reply(self.agent.run(req))?)
+    }
+
     /// 上传初始化：命中秒传时 115 直接入库，没命中时说明要怎么传。
     ///
     /// 大文件会被要求再证明一次：115 给出一段字节范围，`read_range` 读出来算 SHA1 后重发。
