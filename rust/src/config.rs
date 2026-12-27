@@ -19,6 +19,11 @@ static DEFAULTS: LazyLock<Map> = LazyLock::new(|| match embedded("defaults.json"
     Value::Map(m) => m,
     _ => unreachable!("defaults.json 顶层必须是对象"),
 });
+/// 设置页的分组，原样来自 fields.json
+static GROUPS: LazyLock<Vec<Value>> = LazyLock::new(|| match embedded("fields.json") {
+    Value::List(groups) => groups,
+    _ => unreachable!("fields.json 顶层必须是数组"),
+});
 static FIELDS: LazyLock<Vec<Field>> = LazyLock::new(load_fields);
 const EXAMPLE: &str = include_str!("../../config/config.example.yaml");
 
@@ -41,14 +46,22 @@ fn embedded(name: &str) -> Value {
     yaml::parse(text).expect("内置数据文件必须能解析")
 }
 
-/// 设置页字段里启动检查要用到的部分。
-struct Field {
-    key: String,
-    label: String,
-    kind: String,
-    min: Option<f64>,
-    max: Option<f64>,
-    options: Vec<String>,
+/// 设置页的一个字段，启动检查和保存设置都按它来。
+pub(crate) struct Field {
+    pub key: String,
+    pub label: String,
+    pub kind: String,
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+    pub options: Vec<String>,
+}
+
+pub(crate) fn groups() -> &'static [Value] {
+    &GROUPS
+}
+
+pub(crate) fn find_field(key: &str) -> Option<&'static Field> {
+    FIELDS.iter().find(|f| f.key == key)
 }
 
 fn load_fields() -> Vec<Field> {
@@ -56,11 +69,8 @@ fn load_fields() -> Vec<Field> {
         Some(Value::List(l)) => l.clone(),
         _ => Vec::new(),
     };
-    let Value::List(groups) = embedded("fields.json") else {
-        unreachable!("fields.json 顶层必须是数组")
-    };
     let mut out = Vec::new();
-    for f in groups.iter().flat_map(|g| list(g.dig("fields"))) {
+    for f in GROUPS.iter().flat_map(|g| list(g.dig("fields"))) {
         let text = |k: &str| f.dig(k).map(Value::to_string).unwrap_or_default();
         out.push(Field {
             key: text("key"),
@@ -93,6 +103,11 @@ pub fn config_path() -> PathBuf {
     env::var_os("UPILOT_CONFIG").map_or_else(|| "/config/config.yaml".into(), PathBuf::from)
 }
 
+/// 面板实际监听的端口记在这里，与 Python 版相同。
+pub fn port_file(config: &Path) -> PathBuf {
+    config.with_file_name(".http_port")
+}
+
 /// 首次启动时写一份示例配置，并把权限收紧到只有本人可读（里面有 cookie 和密码）。
 fn ensure_config(path: &Path) -> std::io::Result<()> {
     if !path.exists() {
@@ -114,6 +129,7 @@ fn ensure_config(path: &Path) -> std::io::Result<()> {
 #[derive(Clone, Debug)]
 pub struct Config {
     root: Value,
+    path: PathBuf,
 }
 
 impl Config {
@@ -161,6 +177,7 @@ impl Config {
         }
         let cfg = Self {
             root: Value::Map(root),
+            path: path.into(),
         };
         let (errors, _) = cfg.inspect();
         if !errors.is_empty() {
@@ -177,6 +194,54 @@ impl Config {
         &self.root
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// 按 `a.b.c` 改一项，中途缺的层补上。
+    pub fn set(&mut self, key: &str, value: Value) {
+        let mut cur = &mut self.root;
+        for part in key.split('.') {
+            if cur.as_map().is_none() {
+                *cur = Value::Map(Map::default());
+            }
+            let Value::Map(m) = cur else { return };
+            if !m.contains(part) {
+                m.insert(part, Value::Null);
+            }
+            let Some(next) = m.get_mut(part) else { return };
+            cur = next;
+        }
+        *cur = value;
+    }
+
+    /// 写回配置文件，原来的留一份 `.bak`。先写临时文件再替换，中途断电也不会剩下半截。
+    pub fn save(&self) -> std::io::Result<()> {
+        ensure_config(&self.path)?;
+        let beside = |suffix: &str| {
+            let mut name = self.path.clone().into_os_string();
+            name.push(suffix);
+            PathBuf::from(name)
+        };
+        let tmp = beside(&format!(".{:016x}.tmp", fastrand::u64(..)));
+        let body = self.root.as_map().map(yaml::dump).unwrap_or_default();
+        let write = || {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all("# 本文件由界面保存生成（字段说明见 config.example.yaml）\n".as_bytes())?;
+            f.write_all(body.as_bytes())?;
+            f.sync_all()?;
+            fs::copy(&self.path, beside(".bak"))?; // 权限跟着原文件，已经是 600
+            fs::rename(&tmp, &self.path)
+        };
+        write().inspect_err(|_| {
+            let _ = fs::remove_file(&tmp); // 里面有完整的凭据
+        })
+    }
+
     /// 文字类设置：没写、写成空都返回空串。
     pub fn text(&self, key: &str) -> String {
         match self.root.dig(key) {
@@ -186,7 +251,7 @@ impl Config {
     }
 
     /// 数字类设置：没写或写成 null 时用默认值。
-    fn number(&self, key: &str) -> f64 {
+    pub fn number(&self, key: &str) -> f64 {
         let default = || {
             let section = key.split_once('.')?;
             DEFAULTS.get(section.0)?.dig(section.1)?.to_f64()
@@ -199,7 +264,7 @@ impl Config {
     }
 
     /// 整数类设置，小数部分舍去。
-    fn integer(&self, key: &str) -> i64 {
+    pub fn integer(&self, key: &str) -> i64 {
         self.number(key) as i64
     }
 
@@ -215,7 +280,7 @@ impl Config {
     }
 
     /// 列表类设置。面板和启动检查都允许写成一行「.mkv, .mp4」，这里一并拆开。
-    fn list(&self, key: &str) -> Vec<String> {
+    pub fn list(&self, key: &str) -> Vec<String> {
         let items: Vec<String> = match self.root.dig(key) {
             Some(Value::List(l)) => l.iter().map(Value::to_string).collect(),
             Some(Value::Str(s)) => s
@@ -412,7 +477,7 @@ impl ScanSettings {
 }
 
 /// 上传要用的设置。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct UploadSettings {
     pub source: String,
     pub target_root: String,
