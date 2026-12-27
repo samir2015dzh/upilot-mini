@@ -259,9 +259,13 @@ def auth_attempt(cfg: dict, headers, query: str) -> tuple[bool, bool]:
 
 
 def _safe_next(raw: str) -> str:
-    """只允许同源相对路径，挡掉 //evil.com 这类开放跳转。"""
+    """只允许同源相对路径，挡掉 //evil.com 这类开放跳转。
+
+    浏览器把反斜杠当成斜杠、还会忽略制表符，所以 `/\\evil.com` 和 `/<Tab>/evil.com` 也要挡。
+    """
     val = (raw or "").strip()
-    if val.startswith("/") and not val.startswith("//") and "\r" not in val and "\n" not in val:
+    has_control = any(ch < " " or "\x7f" <= ch <= "\x9f" for ch in val)
+    if val.startswith("/") and val[1:2] not in ("/", "\\") and not has_control:
         return val
     return "/"
 

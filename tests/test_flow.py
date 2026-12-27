@@ -326,6 +326,13 @@ async def case_form_auth():
         # 退出：清 Cookie 并回登录页
         code, hdrs, _ = raw(f"{base}/logout", token)
         assert code == 302 and hdrs.get("location") == "/login", "退出应回登录页"
+
+        # 登录后只能跳到本站：浏览器把 `\\` 当成 `/`，还会忽略制表符，都等于 //evil.com
+        good = webui._safe_next
+        assert [good(x) for x in ("/", "/x?a=1&b=/c", " /x ", "/中文")] == ["/", "/x?a=1&b=/c", "/x", "/中文"]
+        for bad in ("", "x", "https://evil.com", "//evil.com", "/\\evil.com", "/\t/evil.com", "/\t\\evil.com",
+                    "/\x00/evil.com", "/a\r\nX: 1", "/a\x7fb", "/a\x85b"):
+            assert good(bad) == "/", f"应拒绝跳转到 {bad!r}"
         assert "Max-Age=0" in hdrs.get("set-cookie", ""), "退出应清 Cookie"
 
         # 关掉鉴权 → 恢复开放
