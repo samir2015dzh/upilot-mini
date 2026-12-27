@@ -40,7 +40,6 @@ KNOWN_DIFFERENCES = """
 - 设置页在 Rust 版还不支持的几项下面多一句说明（NOTES）；核对同集的提示写明只演练。
 - 带引号的 "false"：Python 设置页显示成开，Rust 显示成关（Rust 也确实按关处理）。
 - 请求体上限 1 MB，超过时明确回 413；Python 是 4 MB，超过时当成空请求体。
-- 登录后的跳转地址：Rust 还会挡住 `/\\` 和带制表符的写法，浏览器会把它们当成别的网站。
 - 写不了配置文件时 Rust 返回错误、内存里的设置也不变；Python 直接断开，但内存里已经改了。
 """
 NOTES = ("upload.mode", "upload.cleanup_previous_versions", "notify.enabled")
@@ -307,7 +306,8 @@ def auth_requests(user: str, pwd: str) -> list[tuple]:
         return "POST", "/login?next=/from-url", body, {"Content-Type": kind, **h}
 
     reqs += good
-    reqs += [login(user, pwd), login(user, pwd, "//evil.com"), login(user, pwd, "", "application/json"),
+    reqs += [login(user, pwd), *[login(user, pwd, x) for x in ("//evil.com", "/\\evil.com", "/\t/evil.com", "/a\x7fb", "/a\x85b", "/a\\b")],
+             login(user, pwd, "", "application/json"),
              login(user, "错"), login("<i>", pwd), login(user, pwd), login(user, pwd, Origin="http://evil.example")]
     reqs += [get("/api/task", Authorization=a) for a in ("Basic", "Basic !!!", "Bearer", basic("x", "y"), "Digest x")]
     reqs += good                                    # 清零
