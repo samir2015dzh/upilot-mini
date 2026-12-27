@@ -36,13 +36,12 @@ import store as storemod
 import webui
 
 KNOWN_DIFFERENCES = """
-- 上传模式不能选「秒传优先」：Rust 版还不支持普通上传，存下去的话下次就启动不了。
-- 设置页在 Rust 版还不支持的几项下面多一句说明（NOTES）；核对同集的提示写明只演练。
+- 设置页的「清理旧版」下面多一句说明，核对同集的提示也写明只演练。
 - 带引号的 "false"：Python 设置页显示成开，Rust 显示成关（Rust 也确实按关处理）。
 - 请求体上限 1 MB，超过时明确回 413；Python 是 4 MB，超过时当成空请求体。
 - 写不了配置文件时 Rust 返回错误、内存里的设置也不变；Python 直接断开，但内存里已经改了。
 """
-NOTES = ("upload.mode", "upload.cleanup_previous_versions", "notify.enabled")
+NOTES = ("upload.cleanup_previous_versions",)
 # 比对时存过假 cookie，Rust 版会当真去连 115，所以一律改投到本机没人听的端口
 NOWHERE = "http://127.0.0.1:9"
 SWEEP_TEXT = "已开始同集核对（Rust 版目前只演练，结果只记录，不会删除）"
@@ -115,13 +114,14 @@ def free_port() -> int:
 class Side:
     """其中一版：在自己的目录里跑，端口不同，其余一样。"""
 
-    def __init__(self, run: Run, lang: str, home: Path, auth: dict, only: str | None = None):
+    def __init__(self, run: Run, lang: str, home: Path, auth: dict, only: str | None = None,
+                 mode: str = "rapid_only"):
         self.lang, self.home, self.port = lang, home, free_port()
         (home / "src").mkdir(parents=True)
         self.config = home / "config.yaml"
         self.config.write_text(yaml.safe_dump({
             "paths": {"source": str(home / "src"), "target_root": "/T", "map": [{"from": "a", "to": "/b"}]},
-            "state": {"db": str(home / "state.db")}, "notify": {"url": "http://x"}, "自己加的": [1, {"a": "yes"}],
+            "state": {"db": str(home / "state.db")}, "notify": {"url": "http://x"}, "upload": {"mode": mode}, "自己加的": [1, {"a": "yes"}],
             "http": {"host": "127.0.0.1", "port": self.port, "auth": auth}}, allow_unicode=True), encoding="utf-8")
         seed(home / "state.db", only)
         if lang == "py":
@@ -270,7 +270,7 @@ def config_requests() -> list[tuple]:
     rnd = random.Random(11)
     fields = [f for g in cfgmod.FIELD_GROUPS for f in g["fields"]]
     keep = {"http.auth.enabled", "http.enabled", "paths.source", "http.auth.password", "p115.cookie_from",
-            "p115.cookie", "upload.mode"}
+            "p115.cookie"}
     junk = ["", " ", "abc", "1", "0", "-1", "2.7", "1e3", "1_0", "inf", "nan", "1e400", "99999999999", 5, 2.5, -3, True,
             False, None, [], [1, " a "], {"a": 1}, "true", "是", "ON", "a, b；c，d;e\nf"]
     maps = ["a => /b", "a->b\n#x\n\n c/d/ => e ", "/a/=>/b", "\\a\\ => /b", "a", "a =>", "../a => /b", "a => /b/../c",
@@ -326,7 +326,7 @@ def session(side: Side, user: str, pwd: str) -> str:
 
 def check_requests(run: Run, tmp: Path) -> None:
     # 存 cookie 后 Rust 版会开始处理文件，所以改设置这组的状态库里只有传完的
-    cases = [("不用登录", {}, open_requests()), ("改设置", {}, config_requests())]
+    cases = [("不用登录", {}, open_requests()), ("秒传优先，超时后普通上传", {}, open_requests()), ("改设置", {}, config_requests())]
     for mode in ("basic", "form"):
         for user, pwd in (("admin", "s3cret"), ("管理员", "密码🔐 a+b"), ("", "p")):
             auth = {"enabled": True, "mode": mode, "username": user, "password": pwd}
@@ -336,7 +336,8 @@ def check_requests(run: Run, tmp: Path) -> None:
     cases.append(("在反向代理后面", proxy, [*guess, get("/api/task?token=x", X_Forwarded_For="1.1.1.1, 3.3.3.3")]))
     cases.append(("开了登录但没设密码", {"enabled": True, "mode": "form", "password": ""}, [get("/"), get("/login")]))
     for i, (name, auth, reqs) in enumerate(cases):
-        sides = [Side(run, lang, tmp / f"{lang}{i}", auth, "已上传" if name == "改设置" else None) for lang in ("py", "rs")]
+        sides = [Side(run, lang, tmp / f"{lang}{i}", auth, "已上传" if name == "改设置" else None,
+                      "rapid_then_upload" if "普通上传" in name else "rapid_only") for lang in ("py", "rs")]
         if auth.get("mode") == "form" and auth.get("password"):
             # 一版发的会话，另一版也认；改了签名就不认
             both = [session(s, auth["username"], auth["password"]) for s in sides]
@@ -400,12 +401,11 @@ def check_hostile_input(run: Run, tmp: Path) -> None:
     alive = side.ask(*get("/health"))["code"]
     for s in stuck:
         s.close()
-    side.ask(*js("/api/config", {"values": {"upload.mode": "rapid_then_upload"}}))
-    refused = side.ask(*js("/api/config", {"values": {"scan.interval_seconds": 9, "upload.mode": "rapid_then_upload"}}))
+    refused = side.ask(*js("/api/config", {"values": {"scan.interval_seconds": 9, "upload.mode": "没有这种"}}))
     shutil.rmtree(side.home / "src")
     _, cfg, _ = side.finish()
     log = (side.home / "log.txt").read_text()
-    run.check("之后仍然正常；不支持的上传模式存不进去", ["还活着", "拒绝", "配置没变", "没有内部错误"],
+    run.check("之后仍然正常；没有的上传模式存不进去", ["还活着", "拒绝", "配置没变", "没有内部错误"],
               [200, 400, True, False], [alive, refused["code"], "upload" not in cfg or
               cfg["upload"]["mode"] == "rapid_only" and cfg["scan"]["interval_seconds"] == 30, "panicked" in log])
 

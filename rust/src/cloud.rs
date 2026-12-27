@@ -1,4 +1,4 @@
-//! 云端操作：建目录、秒传。`P115` 是真实账号，`Simulated` 给 `--dry-run` 用。对应 `app/p115.py`。
+//! 云端操作：建目录、秒传、普通上传（分块的部分在 `multipart.rs`）。`P115` 是真实账号，`Simulated` 给 `--dry-run` 用。对应 `app/p115.py`。
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -13,7 +13,8 @@ use crate::cleanup::{Entry, collect_page, page_of};
 use crate::client::{Client, PAGE};
 use crate::config::UploadSettings;
 use crate::error::{Error, Result, check, rate_limited, to_int};
-use crate::store::{Store, now};
+use crate::multipart::part_size;
+use crate::store::{Record, Store, now};
 use crate::value::Value;
 
 const LOG: &str = "upilot.p115";
@@ -37,6 +38,8 @@ pub trait Cloud: Send + Sync {
     /// 目录里的全部文件和子目录。
     fn list(&self, dir_id: i64) -> Result<Vec<Entry>>;
     fn rapid(&self, path: &str, size: i64, sha1: &str, dir_id: i64) -> Result<Rapid>;
+    /// 真的把文件传上去，返回它在云端的标识。只有「秒传优先，超时后普通上传」模式才会走到。
+    fn upload(&self, rec: &Record, sha1: &str, dir_id: i64) -> Result<String>;
 }
 
 pub fn base_name(path: &str) -> &str {
@@ -102,9 +105,23 @@ fn dir_id(resp: &Value) -> Option<i64> {
         .find_map(to_int)
 }
 
+/// 从 115 的应答里取这份文件在云端的标识。普通上传完成时只有 `pick_code`，没有 `file_id`。
+pub(crate) fn upload_mark(resp: &Value) -> String {
+    ["file_id", "id", "pickcode", "pick_code"]
+        .iter()
+        .flat_map(|k| [resp.dig(k), resp.dig("data").and_then(|d| d.dig(k))])
+        .flatten()
+        .find(|v| v.truthy() && v.as_str() != Some("0"))
+        .map(Value::to_string)
+        .unwrap_or_default()
+}
+
 pub struct P115 {
-    client: Client,
-    store: Arc<Store>,
+    pub(crate) client: Client,
+    pub(crate) store: Arc<Store>,
+    /// 普通上传的分块大小（字节）和阿里云地址
+    pub(crate) part_size: u64,
+    pub(crate) oss_endpoint: String,
     min_interval: Duration,
     retries: u32,
     /// 上一次秒传请求的时间，用来保证两次之间至少隔 `min_interval`
@@ -113,11 +130,26 @@ pub struct P115 {
     dirs: Mutex<HashMap<String, i64>>,
 }
 
+/// 没填或不是 http(s) 地址时用默认的。
+fn oss_endpoint(raw: &str) -> String {
+    const DEFAULT: &str = "https://oss-cn-shenzhen.aliyuncs.com";
+    let raw = raw.trim().trim_end_matches('/');
+    if raw.starts_with("https://") || raw.starts_with("http://") {
+        return raw.into();
+    }
+    if !raw.is_empty() {
+        warn!(target: LOG, "upload.oss_endpoint 不是 http(s) 地址（{raw}），改用默认 {DEFAULT}");
+    }
+    DEFAULT.into()
+}
+
 impl P115 {
     pub fn new(client: Client, store: Arc<Store>, cfg: &UploadSettings) -> Self {
         Self {
             client,
             store,
+            part_size: cfg.part_size,
+            oss_endpoint: oss_endpoint(&cfg.oss_endpoint),
             min_interval: Duration::from_secs_f64(cfg.min_interval),
             retries: cfg.transient_retries,
             last_init: Mutex::new(None),
@@ -148,6 +180,29 @@ impl P115 {
                 r => return r,
             }
         }
+    }
+}
+
+impl P115 {
+    /// 上传初始化，秒传和普通上传共用：应答里说明是命中了还是要真传。
+    pub(crate) fn upload_init(
+        &self,
+        what: &str,
+        path: &str,
+        size: i64,
+        sha1: &str,
+        dir_id: i64,
+    ) -> Result<Value> {
+        let name = base_name(path);
+        let resp = self.with_retry(&format!("{what} {name}"), || {
+            self.client
+                .upload_init(name, size as u64, sha1, dir_id, |r| read_range(path, r))
+        })?;
+        if rate_limited(&resp) {
+            // 限流也可能写在 HTTP 200 的正文里，不能当成没命中
+            return Err(Error::Api { errno: 11, resp });
+        }
+        Ok(resp)
     }
 }
 
@@ -246,15 +301,7 @@ impl Cloud for P115 {
     }
 
     fn rapid(&self, path: &str, size: i64, sha1: &str, dir_id: i64) -> Result<Rapid> {
-        let name = base_name(path);
-        let resp = self.with_retry(&format!("秒传初始化 {name}"), || {
-            self.client
-                .upload_init(name, size as u64, sha1, dir_id, |r| read_range(path, r))
-        })?;
-        if rate_limited(&resp) {
-            // 限流也可能写在 HTTP 200 的正文里，不能当成没命中
-            return Err(Error::Api { errno: 11, resp });
-        }
+        let resp = self.upload_init("秒传初始化", path, size, sha1, dir_id)?;
         let text = |key: &str| match resp.dig(key) {
             Some(v) if v.truthy() => Some(v.to_string()),
             _ => None,
@@ -272,11 +319,16 @@ impl Cloud for P115 {
                 .unwrap_or_else(|| format!("status={status}")),
         })
     }
+
+    fn upload(&self, rec: &Record, sha1: &str, dir_id: i64) -> Result<String> {
+        self.multipart(rec, sha1, dir_id)
+    }
 }
 
 /// 不联网，假装前两次没命中、第三次命中，用来看扫描、目录映射和重试是否正常。
 #[derive(Default)]
 pub struct Simulated {
+    part_size: u64,
     dirs: Mutex<HashMap<String, i64>>,
     calls: Mutex<HashMap<String, u32>>,
     /// 「传上去」的文件，(目录, 文件)
@@ -284,6 +336,30 @@ pub struct Simulated {
 }
 
 const SIMULATED_MISSES: u32 = 2;
+
+impl Simulated {
+    pub fn new(part_size: u64) -> Self {
+        Self {
+            part_size,
+            ..Self::default()
+        }
+    }
+
+    fn add_file(&self, name: &str, size: i64, dir_id: i64) -> String {
+        let mut files = self.files.lock().unwrap();
+        let file_id = format!("stub{}", files.len() + 1);
+        let entry = Entry {
+            name: name.into(),
+            fid: Some(file_id.clone()),
+            marks: vec![file_id.clone()],
+            size: Some(size),
+            time: now(),
+            ..Default::default()
+        };
+        files.push((dir_id, entry));
+        file_id
+    }
+}
 
 impl Cloud for Simulated {
     fn ensure_dir(&self, dir: &str) -> Result<i64> {
@@ -314,20 +390,9 @@ impl Cloud for Simulated {
         let n = calls.entry(path.into()).or_default();
         *n += 1;
         let (hit, name) = (*n > SIMULATED_MISSES, base_name(path));
-        let mut files = self.files.lock().unwrap();
-        let file_id = format!("stub{}", files.len() + 1);
+        let mut file_id = String::new();
         if hit {
-            files.push((
-                dir_id,
-                Entry {
-                    name: name.into(),
-                    fid: Some(file_id.clone()),
-                    marks: vec![file_id.clone()],
-                    size: Some(size),
-                    time: now(),
-                    ..Default::default()
-                },
-            ));
+            file_id = self.add_file(name, size, dir_id);
             info!(target: LOG, "[dry-run] 秒传命中 {name}（pid={dir_id}，仅发过 {n} 次校验请求）");
         } else {
             debug!(target: LOG, "[dry-run] 秒传未命中 {name}（第 {n} 次，未上传任何数据）");
@@ -337,5 +402,13 @@ impl Cloud for Simulated {
             file_id,
             reason: "dry-run 模拟未命中".into(),
         })
+    }
+
+    fn upload(&self, rec: &Record, _: &str, dir_id: i64) -> Result<String> {
+        let (name, size) = (base_name(&rec.path), rec.size as u64);
+        let part = part_size(size, self.part_size);
+        let (n, mb) = (size.div_ceil(part).max(1), part >> 20);
+        info!(target: LOG, "[dry-run] 分块上传 {name}：{n} 块 × {mb}MB → pid={dir_id}");
+        Ok(self.add_file(name, rec.size, dir_id))
     }
 }

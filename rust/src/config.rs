@@ -11,6 +11,7 @@ use std::sync::LazyLock;
 use fancy_regex::Regex;
 
 use crate::episode::TitleMatch;
+use crate::notify::NotifySettings;
 use crate::value::{Map, Value};
 use crate::yaml;
 
@@ -126,6 +127,63 @@ fn ensure_config(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// 换掉配置文件的内容，原来的留一份 `.bak`。先写临时文件再替换，中途断电也不会剩下半截。
+fn replace_file(path: &Path, text: &str) -> std::io::Result<()> {
+    ensure_config(path)?;
+    let beside = |suffix: &str| {
+        let mut name = path.to_path_buf().into_os_string();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    let tmp = beside(&format!(".{:016x}.tmp", fastrand::u64(..)));
+    let write = || {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()?;
+        fs::copy(path, beside(".bak"))?; // 权限跟着原文件，已经是 600
+        fs::rename(&tmp, path)
+    };
+    write().inspect_err(|_| {
+        let _ = fs::remove_file(&tmp); // 里面有完整的凭据
+    })
+}
+
+/// 只换掉配置文件里的 cookie，注释和排版不动。环境变量覆盖过的值不会被写进去。
+pub fn save_cookie(path: &Path, cookie: &str) -> std::io::Result<()> {
+    ensure_config(path)?;
+    let text = fs::read_to_string(path)?;
+    // YAML 认得 JSON 写法的字符串，引号和反斜杠都会转义好
+    let line = format!("  cookie: {}", serde_json::Value::from(cookie));
+    let mut found = false;
+    let mut lines: Vec<&str> = Vec::new();
+    for old in text.lines() {
+        let hit = old.trim_start().starts_with("cookie:");
+        found |= hit;
+        lines.push(if hit { &line } else { old });
+    }
+    let text = lines.join("\n") + "\n";
+    let saved = |v: &Value| v.dig("p115.cookie").and_then(Value::as_str) == Some(cookie);
+    if found && yaml::parse(&text).is_ok_and(|v| saved(&v)) {
+        return replace_file(path, &text);
+    }
+    // 写成一行的 `p115: {cookie: …}`、没有这一项等情况，逐行改不对，整个重写
+    let old = yaml::parse(&fs::read_to_string(path)?).unwrap_or(Value::Null);
+    let mut cfg = Config {
+        root: if old.as_map().is_some() {
+            old
+        } else {
+            Value::Map(Map::default())
+        },
+        path: path.into(),
+    };
+    cfg.set("p115.cookie", Value::Str(cookie.into()));
+    cfg.save()
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     root: Value,
@@ -215,31 +273,11 @@ impl Config {
         *cur = value;
     }
 
-    /// 写回配置文件，原来的留一份 `.bak`。先写临时文件再替换，中途断电也不会剩下半截。
+    /// 写回配置文件。
     pub fn save(&self) -> std::io::Result<()> {
-        ensure_config(&self.path)?;
-        let beside = |suffix: &str| {
-            let mut name = self.path.clone().into_os_string();
-            name.push(suffix);
-            PathBuf::from(name)
-        };
-        let tmp = beside(&format!(".{:016x}.tmp", fastrand::u64(..)));
         let body = self.root.as_map().map(yaml::dump).unwrap_or_default();
-        let write = || {
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            f.write_all("# 本文件由界面保存生成（字段说明见 config.example.yaml）\n".as_bytes())?;
-            f.write_all(body.as_bytes())?;
-            f.sync_all()?;
-            fs::copy(&self.path, beside(".bak"))?; // 权限跟着原文件，已经是 600
-            fs::rename(&tmp, &self.path)
-        };
-        write().inspect_err(|_| {
-            let _ = fs::remove_file(&tmp); // 里面有完整的凭据
-        })
+        let head = "# 本文件由界面保存生成（字段说明见 config.example.yaml）\n";
+        replace_file(&self.path, &format!("{head}{body}"))
     }
 
     /// 文字类设置：没写、写成空都返回空串。
@@ -277,6 +315,11 @@ impl Config {
             Some(v) => v.truthy(),
             None => false,
         }
+    }
+
+    /// 是不是「秒传优先，超时后普通上传」。空着、写错的都按「仅秒传」：普通上传要花上行流量。
+    pub fn allow_upload(&self) -> bool {
+        self.text("upload.mode").trim().to_lowercase() == "rapid_then_upload"
     }
 
     /// 列表类设置。面板和启动检查都允许写成一行「.mkv, .mp4」，这里一并拆开。
@@ -476,6 +519,8 @@ impl ScanSettings {
     }
 }
 
+pub(crate) const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
 /// 上传要用的设置。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct UploadSettings {
@@ -498,6 +543,18 @@ pub struct UploadSettings {
     pub long_interval: i64,
     /// 等得越久问得越慢：(第一次没命中之后多少秒, 间隔秒数)，按时间升序
     pub long_backoff: Vec<(f64, i64)>,
+    /// 允许普通上传
+    pub allow_upload: bool,
+    /// 没命中就直接上传的小文件（字节）
+    pub small_bytes: f64,
+    /// 等了这么多小时还没命中就转普通上传
+    pub retry_max_hours: f64,
+    /// 普通上传的单文件上限（字节），0 是不限
+    pub max_bytes: i64,
+    /// 普通上传的分块大小（字节）
+    pub part_size: u64,
+    pub oss_endpoint: String,
+    pub notify: NotifySettings,
 }
 
 impl UploadSettings {
@@ -549,6 +606,13 @@ impl UploadSettings {
                 n => n,
             },
             long_backoff,
+            allow_upload: cfg.allow_upload(),
+            small_bytes: cfg.number("upload.small_file_mb") * 1024.0 * 1024.0,
+            retry_max_hours: cfg.number("retry.max_hours"),
+            max_bytes: (cfg.number("upload.max_file_gb").max(0.0) * GIB) as i64,
+            part_size: cfg.integer("upload.partsize_mb").clamp(1, 5 * 1024) as u64 * 1024 * 1024,
+            oss_endpoint: cfg.text("upload.oss_endpoint"),
+            notify: NotifySettings::new(cfg),
         }
     }
 
@@ -632,6 +696,36 @@ mod tests {
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[test]
+    fn login_only_touches_the_cookie() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let ck = r#"UID=1_A; SEID="x\y""#;
+        let old = "# 我的注释\np115:\n  cookie: \"old\"   # 旧的\n  app: ipad\nscan:\n  stable_rounds: 3\n";
+        for (before, keeps) in [
+            (old, true),
+            (
+                "p115: {cookie: old, app: ipad}\nscan: {stable_rounds: 3}\n",
+                false,
+            ),
+            ("p115: {app: ipad}\nscan: {stable_rounds: 3}\n", false),
+            ("scan: {stable_rounds: 3}\n", false),
+        ] {
+            fs::write(&path, before).unwrap();
+            save_cookie(&path, ck).unwrap();
+            let after = fs::read_to_string(&path).unwrap();
+            assert_eq!(after.contains("# 我的注释"), keeps, "{after}");
+            let cfg = Config::load_from(&path).unwrap();
+            assert_eq!(cfg.text("p115.cookie"), ck, "{after}");
+            assert_eq!(cfg.integer("scan.stable_rounds"), 3, "{after}");
+            assert_eq!(
+                cfg.text("p115.app") == "ipad",
+                before.contains("ipad"),
+                "{after}"
+            );
+        }
     }
 
     #[test]

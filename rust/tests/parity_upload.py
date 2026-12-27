@@ -190,6 +190,17 @@ def check_functions(run: Run) -> None:
 COOKIE = "UID=100_A1_1; CID=c; SEID=s; KID=k"
 
 
+def read_body(h) -> bytes:
+    if "chunked" not in (h.headers.get("Transfer-Encoding") or ""):
+        return h.rfile.read(int(h.headers.get("Content-Length") or 0))
+    out = b""
+    while n := int(h.rfile.readline().split(b";")[0], 16):
+        out += h.rfile.read(n)
+        h.rfile.readline()
+    h.rfile.readline()
+    return out
+
+
 class Fake115:
     """假 115：`reply(文件名, 第几次)` 决定每个文件的初始化结果。"""
 
@@ -209,23 +220,26 @@ class Fake115:
                 return
 
             def do_GET(self):
-                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                body = read_body(self)
                 with lock:
                     out = outer.handle(self, body)
                 if out is None:                 # 不回应，直接断开
                     self.close_connection = True
                     return
-                status, data = out
+                status, data, *headers = out
                 self.send_response(status)
                 self.send_header("Content-Length", str(len(data)))
+                for k, v in dict(*headers).items():
+                    self.send_header(k, v)
                 self.end_headers()
                 self.wfile.write(data)
 
-            do_POST = do_GET
+            do_POST = do_PUT = do_GET
 
         lock = threading.Lock()
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.srv.daemon_threads = True
+        self.srv.handle_error = lambda *a: None         # 对方断开很正常，不用打出来
         self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
 
@@ -400,9 +414,51 @@ def request(url="", *a, headers=None, **kw):
 u3.request = request
 import main, time
 main.SWEEP_INTERVAL = min(300, time.monotonic() / 2)    # 刚开机的机器上，第一次巡检也要马上跑
-sys.argv = ["main.py", "run"]
+sys.argv = ["main.py", *(sys.argv[3:] or ["run"])]
 raise SystemExit(main.main())
 """
+
+
+def serve(run: Run, lang: str, name: str, home: Path, url: str, count: int) -> int:
+    """让一版一直跑到 `count` 个文件都有结果，返回退出码。"""
+    cmd = ([sys.executable, "-c", PY_DRIVER, str(APP), url] if lang == "py"
+           else [str(run.dir / "examples" / "parity"), "run", url])
+    with open(home / "log.txt", "wb") as log:
+        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
+                                env={**os.environ, "UPILOT_CONFIG": str(home / "config.yaml"),
+                                     "HOME": str(home)})     # p115client 把 userkey 存在主目录里
+        deadline = time.time() + RUN_LIMIT
+        while proc.poll() is None and not settled(home / "state.db", count):
+            if time.time() > deadline:
+                proc.kill()
+                raise SystemExit(f"{lang} 在「{name}」里 {RUN_LIMIT} 秒还没跑完：\n{(home / 'log.txt').read_text()}")
+            time.sleep(0.3)
+        time.sleep(3)                           # 再多跑一轮：不该有新的请求
+        proc.send_signal(signal.SIGTERM)
+        return proc.wait(20)
+
+
+def read_rows(db: Path, src: Path) -> dict[str, dict]:
+    """库里的记录，去掉每次都不同的部分。"""
+    con = sqlite3.connect(db)
+    con.row_factory = sqlite3.Row
+    rows = {}
+    for r in map(dict, con.execute("SELECT * FROM files")):
+        rel = r.pop("path").removeprefix(f"{src}/")
+        for k in ("ino", "created_at"):
+            r.pop(k)
+        wait = r.pop("next_retry_at")
+        updated = r.pop("updated_at")
+        wait = None if wait is None else max(0, wait - updated)
+        r["first_failed_at"] = r["first_failed_at"] is not None
+        if "不算重试次数" in (r["message"] or ""):       # 等多久是随机的，只看在不在范围内
+            low, high = (0, 60) if "限制" in r["message"] else (55, 91)
+            r["message"], wait = re.sub(r"\d+", "N", r["message"]), low <= (wait or 0) <= high
+        elif wait is not None:
+            wait = 0 if r["status"] == "已上传" else round(wait)    # 传完后这一列只是上次留下的
+        rows[rel] = {**r, "wait": wait}
+    con.close()
+    return rows
 
 
 def play(run: Run, lang: str, name: str, tmp: Path) -> dict:
@@ -434,40 +490,11 @@ upload: {{concurrency: 1, init_min_interval: 0, transient_retries: 1, cleanup_pr
 retry: {{interval_seconds: 1, max_count: 2, long_interval_seconds: 1200, long_backoff: [[0, 1800]]}}
 http: {{enabled: false}}
 """, encoding="utf-8")
-    cmd = ([sys.executable, "-c", PY_DRIVER, str(APP), net.url] if lang == "py"
-           else [str(run.dir / "examples" / "parity"), "run", net.url])
-    with open(home / "log.txt", "wb") as log:
-        proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
-                                env={**os.environ, "UPILOT_CONFIG": str(home / "config.yaml"),
-                                     "HOME": str(home)})     # p115client 把 userkey 存在主目录里
-        count, deadline = seeds + len(list(src.rglob("*.mkv"))), time.time() + RUN_LIMIT
-        while proc.poll() is None and not settled(home / "state.db", count):
-            if time.time() > deadline:
-                proc.kill()
-                raise SystemExit(f"{lang} 在「{name}」里 {RUN_LIMIT} 秒还没跑完：\n{(home / 'log.txt').read_text()}")
-            time.sleep(0.3)
-        time.sleep(3)                           # 再多跑一轮：不该有新的请求
-        proc.send_signal(signal.SIGTERM)
-        code = proc.wait(20)
+    code = serve(run, lang, name, home, net.url, seeds + len(list(src.rglob("*.mkv"))))
     net.srv.shutdown()
 
+    rows = read_rows(home / "state.db", src)
     con = sqlite3.connect(home / "state.db")
-    con.row_factory = sqlite3.Row
-    rows = {}
-    for r in map(dict, con.execute("SELECT * FROM files")):
-        rel = r.pop("path").removeprefix(f"{src}/")
-        for k in ("ino", "created_at"):
-            r.pop(k)
-        wait = r.pop("next_retry_at")
-        updated = r.pop("updated_at")
-        wait = None if wait is None else max(0, wait - updated)
-        r["first_failed_at"] = r["first_failed_at"] is not None
-        if "不算重试次数" in (r["message"] or ""):       # 等多久是随机的，只看在不在范围内
-            low, high = (0, 60) if "限制" in r["message"] else (55, 91)
-            r["message"], wait = re.sub(r"\d+", "N", r["message"]), low <= (wait or 0) <= high
-        elif wait is not None:
-            wait = 0 if r["status"] == "已上传" else round(wait)    # 传完后这一列只是上次留下的
-        rows[rel] = {**r, "wait": wait}
     cids = con.execute("SELECT k, v FROM meta ORDER BY k").fetchall()
     replaced = con.execute("SELECT dir, kept, removed, basis, dry FROM replacements ORDER BY dir, kept, id").fetchall()
     con.close()

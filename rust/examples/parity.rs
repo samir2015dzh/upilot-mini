@@ -12,10 +12,10 @@ use upilot_mini::config::{Config, UploadSettings, find_cookie};
 use upilot_mini::episode::{
     TitleMatch, group_same_episode, parse_episode, titles_compatible, version_score,
 };
-use upilot_mini::store::{Store, Uploaded};
+use upilot_mini::store::{Record, Store, Uploaded};
 use upilot_mini::uploader::{Uploader, wait_text};
 use upilot_mini::value::Value;
-use upilot_mini::{error, logging, service, yaml};
+use upilot_mini::{error, logging, login, service, yaml};
 
 fn json(line: &str) -> Value {
     serde_json::from_str::<serde_json::Value>(line)
@@ -92,6 +92,9 @@ impl Cloud for Tree {
         }
     }
     fn rapid(&self, _: &str, _: i64, _: &str, _: i64) -> error::Result<Rapid> {
+        panic!("巡检不能上传")
+    }
+    fn upload(&self, _: &Record, _: &str, _: i64) -> error::Result<String> {
         panic!("巡检不能上传")
     }
 }
@@ -192,6 +195,14 @@ fn main() {
     let cmd = args.get(1).map_or("", String::as_str);
     if cmd == "run" {
         return run_service(&args[2]);
+    }
+    if cmd == "login" {
+        let client = Client::new("").with_gateway(&args[2]);
+        if let Err(e) = login::run(&Config::load().unwrap(), &client) {
+            println!("{e}");
+            std::process::exit(1);
+        }
+        return;
     }
     let mode = TitleMatch::parse(args.get(2).map_or("", String::as_str));
     let mut out = BufWriter::new(stdout().lock());

@@ -302,6 +302,7 @@ impl Panel {
             0 => 900,
             n => n,
         };
+        let upload = cfg.allow_upload();
         Ok(json!({
             "ok": true,
             "dry_run": self.dry_run,
@@ -330,8 +331,12 @@ impl Panel {
                 "stable_rounds": raw("scan.stable_rounds"),
                 "concurrency": raw("upload.concurrency"),
                 "small_file_mb": raw("upload.small_file_mb"),
-                "upload_mode": "rapid_only",
-                "upload_mode_label": "仅秒传（不消耗上行流量）",
+                "upload_mode": if upload { "rapid_then_upload" } else { "rapid_only" },
+                "upload_mode_label": if upload {
+                    "秒传优先，超时后普通上传"
+                } else {
+                    "仅秒传（不消耗上行流量）"
+                },
                 "partsize_mb": raw("upload.partsize_mb"),
                 "init_min_interval": raw("upload.init_min_interval"),
                 "retry_interval": raw("retry.interval_seconds"),
@@ -442,9 +447,15 @@ impl Panel {
             "retry" => (db(self.store.requeue_one(&path))?, "已重新排队，即将处理"),
             "retry-now" => (db(retry_now())?, "已提前到期，即将重试秒传"),
             "upload-now" => {
-                let n = db(retry_now())?;
+                let done = if self.control.config().allow_upload() {
+                    let n = db(self.store.mark_ready(&path))?;
+                    (n, "已跳过等待，立即处理")
+                } else {
+                    let n = db(retry_now())?;
+                    (n, "仅秒传模式：立即重试秒传，不会普通上传")
+                };
                 self.control.order(|s| s.process_first = Some(path.clone()));
-                (n, "仅秒传模式：立即重试秒传，不会普通上传")
+                done
             }
             "delete" => {
                 let message = "记录已删除，文件未受影响，下次扫描时会重新入队";

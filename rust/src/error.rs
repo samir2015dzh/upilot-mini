@@ -62,12 +62,48 @@ pub enum Error {
     /// 连不上、超时、断开
     Network(String),
     Other(String),
+    /// 普通上传失败。怎么处理既看原因，也看传到了哪一步
+    Upload {
+        stage: Stage,
+        source: Box<Error>,
+    },
+}
+
+/// 普通上传断在哪一步。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Stage {
+    /// 还没开始传数据
+    Before,
+    /// 传成了至少一块：下次接着传就行
+    Moving,
+    /// 这次一块都没传成，或者传完了却没能入库。反复重来会白费上行流量，要算一次异常
+    Stuck,
 }
 
 impl Error {
+    pub fn upload(stage: Stage, source: Error) -> Self {
+        let source = Box::new(source);
+        Error::Upload { stage, source }
+    }
+
+    /// 真正的原因，不管外面包没包「普通上传失败」。
+    fn cause(&self) -> &Error {
+        match self {
+            Error::Upload { source, .. } => source.cause(),
+            other => other,
+        }
+    }
+
+    pub fn stage(&self) -> Option<Stage> {
+        match self {
+            Error::Upload { stage, .. } => Some(*stage),
+            _ => None,
+        }
+    }
+
     /// 登录失效、cookie 过期、被踢下线。
     pub fn is_auth(&self) -> bool {
-        match self {
+        match self.cause() {
             Error::Api { errno, resp } => {
                 *errno == EAUTH || business_code(resp) == Some(TOO_MANY_APPS)
             }
@@ -77,10 +113,10 @@ impl Error {
 
     /// 115 的硬限流或风控：应暂停所有请求，也不能当成「没命中」。
     pub fn is_rate_limited(&self) -> bool {
-        match self {
+        match self.cause() {
             Error::Api { resp, .. } => rate_limited(resp),
             Error::Http { status, .. } => RATE_LIMIT_HTTP.contains(&i64::from(*status)),
-            Error::Network(s) | Error::Other(s) => has_any(s, &RATE_LIMIT_TEXT),
+            other => has_any(&other.to_string(), &RATE_LIMIT_TEXT),
         }
     }
 
@@ -89,7 +125,7 @@ impl Error {
         if self.is_rate_limited() || self.is_auth() {
             return false;
         }
-        match self {
+        match self.cause() {
             Error::Api { errno, resp } => {
                 [EAGAIN, EBUSY].contains(errno)
                     || business_code(resp).is_some_and(|c| SOFT_BUSY_CODES.contains(&c))
@@ -101,7 +137,7 @@ impl Error {
 
     /// 网络不通或 115 的服务器暂时出错。不是文件的问题，过一会儿再试就行。
     pub fn is_unreachable(&self) -> bool {
-        match self {
+        match self.cause() {
             Error::Network(_) => true,
             Error::Http { status, .. } => matches!(status, 500 | 502..=504),
             _ => false,
@@ -111,12 +147,12 @@ impl Error {
     /// 值得原地等几秒再试。
     pub fn is_transient(&self) -> bool {
         self.is_unreachable()
-            || matches!(self, Error::Api { errno, .. } if [EAGAIN, EBUSY].contains(errno))
+            || matches!(self.cause(), Error::Api { errno, .. } if [EAGAIN, EBUSY].contains(errno))
     }
 
     /// 给人看的原因，不带 errno 前缀。
     pub fn detail(&self) -> String {
-        match self {
+        match self.cause() {
             Error::Api { resp, .. } => resp.to_string(),
             other => other.to_string(),
         }
@@ -130,6 +166,7 @@ impl fmt::Display for Error {
             Error::Http { status, reason } => write!(f, "HTTP Error {status}: {reason}"),
             Error::Network(s) => write!(f, "网络不通：{s}"),
             Error::Other(s) => f.write_str(s),
+            Error::Upload { source, .. } => write!(f, "分块上传失败：{source}"),
         }
     }
 }
