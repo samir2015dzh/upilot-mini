@@ -456,6 +456,28 @@ class ProgressThrottle:
         self.last_pct = pct
 
 
+def _check_business(resp) -> None:
+    """115 返回 state:false 时抛对应异常（登录失效 → EAUTH，限频 → EBUSY …）。"""
+    if isinstance(resp, dict) and not resp.get("state", True):
+        from p115client import check_response
+        check_response(resp)
+
+
+def _parse_upload_init(_, content) -> dict:
+    """解上传初始化的响应。和 p115client 自带的解析只差一点：没有 status 的错误正文
+    （登录失效、限频）在这里转成异常，否则库里取 resp["status"] 会抛 KeyError，看不出原因。
+    """
+    raw = bytes(content)
+    try:
+        resp = json.loads(raw)                       # 网关报错可能是明文 JSON
+    except ValueError:                               # 正常响应是加密的
+        from p115cipher import ecdh_aes_decrypt
+        resp = json.loads(bytes(ecdh_aes_decrypt(raw)))
+    if "status" not in resp:
+        _check_business(resp)
+    return resp
+
+
 class P115:
     """真实 115 客户端。"""
 
@@ -532,6 +554,10 @@ class P115:
             if path in self._cid_mem:
                 return self._cid_mem[path]
             resp = await self.client.fs_makedirs(path, async_=True)
+            # fs_makedirs 不自己检查业务错误：HTTP 200 + {"state": false, "errno": 99}
+            # 会原样返回。不在这里转成异常，cookie 失效就只是一句「无法解析 cid」，
+            # 断路器认不出来，3 次后整批文件被标成「错误」。
+            _check_business(resp)
             cid = parse_dir_cid(resp)
             if cid is None:
                 raise RuntimeError(f"fs_makedirs 无法解析 cid：{path} / {str(resp)[:200]}")
@@ -997,7 +1023,8 @@ class P115:
 
     # ---------- 秒传 ----------
 
-    async def rapid(self, file_path: str, size: int, sha1: str, pid: int) -> tuple[bool, dict]:
+    async def _upload_init(self, file_path: str, size: int, sha1: str, pid: int, what: str) -> dict:
+        """上传初始化：秒传和分块上传共用（同一个接口，返回里说明命中还是要真传）。"""
         fname = os.path.basename(file_path)
 
         async def read_range(range_spec: str) -> bytes:
@@ -1013,13 +1040,18 @@ class P115:
             return await self.client.upload_file_init(
                 filename=fname, filesize=size, filesha1=sha1,
                 read_range_bytes_or_hash=read_range, pid=pid, async_=True,
+                parse=_parse_upload_init,
             )
 
-        resp = await self._retry_transient(call, f"秒传初始化 {fname}")
+        resp = await self._retry_transient(call, f"{what} {fname}")
         # check_response 通常会把限流变成异常；万一返回了 state:false 的正文，
         # 也要认出来，不能落到下面被当成「秒传未命中」。
         if is_rate_limited(resp):
             raise RateLimitedError(_blob(resp) or "115 限流或风控", resp)
+        return resp
+
+    async def rapid(self, file_path: str, size: int, sha1: str, pid: int) -> tuple[bool, dict]:
+        resp = await self._upload_init(file_path, size, sha1, pid, "秒传初始化")
         data = resp.get("data") or {}
         hit = resp.get("reuse") is True and resp.get("state") is True
         info = {
@@ -1036,19 +1068,19 @@ class P115:
 
     async def multipart(self, file_path: str, pid: int, sha1: str, record: dict) -> dict:
         from p115client.tool import P115MultipartUpload
-        from p115oss import (oss_multipart_upload_init, oss_multipart_upload_part_iter,
-                             upload_file_init as oss_upload_file_init)
+        from p115oss import oss_multipart_upload_init, oss_multipart_upload_part_iter
         from p115oss.oss import oss_url
 
         endpoint = oss_endpoint(getattr(self, "cfg", None) or {})
-        headers = {"cookie": self.client.cookies}
+        # 发给阿里云的请求只靠 OSS 临时令牌签名，不带 115 cookie（那是另一家的服务器，
+        # 而且 client.cookies 是 CookieJar，当请求头用本来就不对）。
 
         up, parts = None, []
         if record.get("upload_id") and record.get("upload_oss_url") and record.get("upload_callback"):
             try:
                 up = P115MultipartUpload(record["upload_oss_url"], file_path,
                                          json.loads(record["upload_callback"]), record["upload_id"])
-                parts = list(await up.list_parts(async_=True, headers=headers) or [])
+                parts = list(await up.list_parts(async_=True) or [])
                 logger.info("断点续传：%s 已有 %d 个分块", os.path.basename(file_path), len(parts))
             except Exception as exc:  # noqa: BLE001
                 # 暂时读不到分块不等于断点失效；交给调度器退避，不能重传已完成的块。
@@ -1059,19 +1091,22 @@ class P115:
                 up, parts = None, []
 
         if up is None:
-            async def init():
-                return await oss_upload_file_init(
-                    file=file_path, pid=pid, filename=os.path.basename(file_path),
-                    filesha1=sha1, filesize=os.path.getsize(file_path),
-                    endpoint=endpoint, async_=True, headers=headers,
-                )
-            resp = await self._retry_transient(init, f"上传初始化 {os.path.basename(file_path)}")
-            data = resp.get("data") or {}
-            url = resp.get("url") or data.get("url") or ""
-            if not url:
-                url = oss_url(data.get("object"), bucket=data.get("bucket"), endpoint=endpoint)
-            callback = data.get("callback") or resp.get("callback")
-            upload_id = await oss_multipart_upload_init(url, async_=True, headers=headers)
+            # 用和秒传同一个账号接口。原来调 p115oss.upload_file_init 却没传 user_id/user_key，
+            # 它会改走要 authorization 头的开放接口，普通上传必然失败。
+            resp = await self._upload_init(file_path, os.path.getsize(file_path), sha1, pid,
+                                           "上传初始化")
+            if resp.get("reuse") is True and resp.get("state") is True:
+                # 等待期间别人传了同样的文件：初始化直接命中，没有分块可传。
+                logger.info("上传初始化时已秒传命中：%s", os.path.basename(file_path))
+                return {"state": True, "reuse": True, "file_id": upload_mark(resp)}
+            data = resp.get("data") or resp
+            callback = data.get("callback")
+            if not (data.get("object") and data.get("bucket") and callback):
+                reason = (resp.get("message") or resp.get("error") or resp.get("msg")
+                          or resp.get("statusmsg") or f"status={resp.get('status')}")
+                raise RuntimeError(f"115 没有给出上传地址：{reason}")
+            url = oss_url(data["object"], bucket=data["bucket"], endpoint=endpoint)
+            upload_id = await oss_multipart_upload_init(url, async_=True)
             up = P115MultipartUpload(url, file_path, callback, upload_id)
             fresh_size = part_size_for(os.path.getsize(file_path), self.partsize)
             self.store.set(record["path"], upload_id=upload_id, upload_oss_url=url,
@@ -1114,7 +1149,7 @@ class P115:
                     async for part in oss_multipart_upload_part_iter(
                         up.url, up.upload_id, fh,
                         part_number_start=len(done) + 1, partsize=partsize,
-                        endpoint=endpoint, reporthook=reporthook, async_=True, headers=headers,
+                        endpoint=endpoint, reporthook=reporthook, async_=True,
                     ):
                         done.append(part)
                         failures = 0               # 只要还在往前走，就不累计失败次数
@@ -1131,9 +1166,13 @@ class P115:
                     await asyncio.sleep(wait)
         progress.update(sent / total * 100, force=True)
 
-        result = await up.complete(done, async_=True, headers=headers)
+        result = await up.complete(done, async_=True)
+        # 数据到了阿里云不等于进了网盘：要等 OSS 回调 115、115 应答成功才算。回调失败时
+        # OSS 返回的是 XML（203 CallbackFailed）或 state:false。当成功处理的话，
+        # 开了「传完删本地」就会把网盘里并不存在的文件从本地删掉。
         if not isinstance(result, dict):
-            return {"state": True}
+            raise RuntimeError(f"分块已传完，但 115 没有确认入库：{str(result)[:200]}")
+        _check_business(result)
         # OSS 完成后的 115 回调响应里带的是 pick_code/pickcode、没有 file_id ——
         # 不补这一手，分块路径落库的标识就是空的，「别删刚上传那条」那道护栏会缺一角
         if not result.get("file_id"):
