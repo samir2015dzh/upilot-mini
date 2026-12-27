@@ -85,13 +85,26 @@ fn dry_run_touches_neither_files_nor_the_real_database() {
 }
 
 #[test]
-fn refuses_modes_that_are_not_ported() {
+fn dry_run_uploads_and_notifies_nobody() {
     let tmp = tempfile::tempdir().unwrap();
-    let extra = "upload: {mode: rapid_then_upload}";
-    let out = command(tmp.path(), &["run"], extra).output().unwrap();
-    assert_eq!(out.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("rapid_only"));
-    assert!(!tmp.path().join("state.db").exists());
+    let dir = tmp.path();
+    let hook = TcpListener::bind("127.0.0.1:0").unwrap();
+    hook.set_nonblocking(true).unwrap();
+    let extra = format!(
+        "upload: {{mode: rapid_then_upload, delete_after_upload: true}}\n\
+         notify: {{enabled: true, on: both, url: 'http://{}'}}",
+        hook.local_addr().unwrap()
+    );
+    let mut c = command(dir, &["run", "--dry-run"], &extra);
+    fs::write(dir.join("src/a.mkv"), "content").unwrap();
+    let child = c.spawn().unwrap();
+    sleep(Duration::from_secs(5));
+    let (code, log) = terminate(child);
+    assert_eq!(code, Some(0), "{log}");
+    // 小文件，第一次没命中就转普通上传
+    assert!(log.contains("分块上传完成：a.mkv"), "{log}");
+    assert!(dir.join("src/a.mkv").exists(), "dry-run 删了真文件：{log}");
+    assert!(hook.accept().is_err(), "dry-run 发了通知");
 }
 
 #[test]

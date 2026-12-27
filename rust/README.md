@@ -1,7 +1,7 @@
 # UPilot-mini Rust 版（移植中）
 
 目标是换掉 Python 版，但**配置文件、状态库、接口和面板都不变**，随时能换回去。
-现在能监控目录并秒传，也有网页面板，但没有扫码登录、通知和普通上传，洗版清理只演练不删除，日常使用请继续用 Python 版镜像。
+功能基本齐了，只差洗版清理：目前只演练、不删除。还没有用真实账号跑过，日常使用请继续用 Python 版镜像。
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
@@ -9,7 +9,7 @@
 | 2 | 115 客户端、秒传、重试、限流和登录失效处理，`--dry-run` | 完成，待真实账号试跑 |
 | 3 | 洗版清理和同集巡检 | 演练完成，与 Python 版一致；真删还没有 |
 | 4 | 网页面板、`/health`、`healthcheck` | 完成 |
-| 5 | 扫码登录、通知、分块上传 | 未开始 |
+| 5 | 扫码登录、通知、普通上传（分块、断点续传） | 完成，待真实账号试跑 |
 | 6 | 单独的镜像标签试跑，稳定后替换 | 未开始 |
 
 ## 试用
@@ -18,16 +18,19 @@
 cd rust && cargo build --release
 export UPILOT_CONFIG=/path/config.yaml
 ./target/release/upilot-mini --dry-run    # 离线自检：不联网，用状态库的副本，不删文件
+./target/release/upilot-mini login        # 扫码登录，把 cookie 写进配置文件
 ./target/release/upilot-mini              # 正式运行，Ctrl+C 停止
 ```
 
 - 可以直接用 Python 版的配置和状态库，但**两版不要同时跑同一个状态库**。
-- 只支持 `upload.mode: rapid_only`；设成 `rapid_then_upload` 会拒绝启动，不会悄悄换一种行为。
-- 开着 `upload.delete_after_upload` 时，秒传命中后同样会删除本地源文件。第一次试建议先关掉。
+- `login` 会把所选身份（`p115.app`）在别处的登录挤下线，原来的配置文件留在 `config.yaml.bak`。
+- `upload.mode: rapid_then_upload` 会真的上传文件内容、占用上行带宽，默认的 `rapid_only` 永远不会。
+  没传完的文件会留下断点，两版可以互相接着传。
+- 开着 `upload.delete_after_upload` 时，秒传命中或普通上传得到 115 确认后，会删除本地源文件。第一次试建议先关掉。
 - **洗版只演练**：开着 `upload.cleanup_previous_versions` 时，会把「本该清掉哪些旧版」写进日志、文件记录和
   状态库的洗版记录（标着「仅记录」），程序里没有任何删除云端文件的代码。
 - 面板就是 Python 版那一套（`app/static/`，编译进程序里），登录状态也通用：换版本后不用重新登录。
-  `--dry-run` 时同样会打开面板，但在上面**保存设置会写进真的配置文件**，点任务操作只影响状态库的副本。
+  `--dry-run` 不上传、不发通知，但同样会打开面板，在上面**保存设置会写进真的配置文件**，点任务操作只影响状态库的副本。
 - 在面板保存设置会重写配置文件，手写的注释会丢，与 Python 版相同；上一份留在 `config.yaml.bak`。
 - 面板默认监听所有网卡、不用登录。端口被占用时程序会说明原因并退出。
 
@@ -40,14 +43,15 @@ cargo build --bins --examples
 python tests/parity.py          # 配置、扫描、集数识别：与 Python 版逐项比对，只需要 PyYAML
 python tests/parity_cleanup.py  # 洗版：Python 真的会删哪些，Rust 就必须列出哪些
 python tests/parity_upload.py   # 秒传：协议数据和完整流程
+python tests/parity_transfer.py # 普通上传、通知、扫码登录：比较请求、云端拼出来的内容和状态库
 python tests/parity_panel.py    # 面板：同一串请求发给两版，比较应答、状态库和写回的配置
 ```
 
 - `app/` 下的 Python 代码是标准答案。这些比对脚本用同样的输入跑两版，结果必须一致；
   故意不同的地方列在各自的 `KNOWN_DIFFERENCES`。
-- 后三个需要 `requirements.txt` 里的全部依赖。都不联网，每个不到一分钟。
-- 完整流程对着本机的假 115 服务器跑。能改请求地址的入口只在 `examples/parity.rs` 里，
-  正式程序只会把 cookie 发给 115。
+- 后四个需要 `requirements.txt` 里的全部依赖。都不联网，每个不到一分钟。
+- 完整流程对着本机的假 115 和假阿里云跑。能改请求地址的入口只在 `examples/parity.rs` 里，
+  正式程序只会把 cookie 发给 115；普通上传的数据直接传给阿里云，用 115 发的临时令牌，不带 cookie。
 - 改了 Python 版的默认值或设置页字段后，运行 `python tests/parity.py --export` 更新 `data/*.json`。
 
 ## 跟进 p115 的更新

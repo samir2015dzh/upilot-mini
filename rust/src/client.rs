@@ -6,24 +6,26 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use sha1::{Digest, Sha1};
 use ureq::Agent;
-use ureq::http::Response;
+use ureq::http::{Response, request};
 
 use crate::cipher::{UploadInit, decrypt, hex, quote};
 use crate::error::{Error, Result, check};
+use crate::oss::Token;
 use crate::value::Value;
 
-const APP_VERSION: &str = "36.2.28";
+pub(crate) const APP_VERSION: &str = "36.2.28";
 const WEB_API: &str = "https://webapi.115.com";
-const UPLOAD_API: &str = "https://uplb.115.com";
+pub(crate) const UPLOAD_API: &str = "https://uplb.115.com";
 /// 列目录每页要多少条
 pub const PAGE: usize = 1150;
 /// 应答超过这么大就不正常了
 const MAX_REPLY: u64 = 16 * 1024 * 1024;
 
 pub struct Client {
-    agent: Agent,
+    pub(crate) agent: Agent,
     cookie: String,
     user_key: Mutex<Option<String>>,
+    pub(crate) oss_token: Mutex<Option<Token>>,
     gateway: Option<String>,
 }
 
@@ -46,6 +48,7 @@ impl Client {
             agent,
             cookie: pairs.join("; "),
             user_key: Mutex::new(None),
+            oss_token: Mutex::new(None),
             gateway: None,
         }
     }
@@ -54,6 +57,20 @@ impl Client {
     pub fn with_gateway(mut self, url: &str) -> Self {
         self.gateway = Some(url.trim_end_matches('/').into());
         self
+    }
+
+    /// 不带 cookie 的请求，`url` 是完整地址。
+    pub(crate) fn request(&self, method: &str, url: &str) -> request::Builder {
+        let start = url.find("://").map_or(0, |i| i + 3);
+        let end = url[start..].find('/').map_or(url.len(), |i| start + i);
+        let (origin, path_query) = url.split_at(end);
+        let req = ureq::http::Request::builder()
+            .method(method)
+            .uri(self.url(origin, path_query));
+        match self.gateway {
+            Some(_) => req.header("x-orig-host", &origin[start..]),
+            None => req,
+        }
     }
 
     fn url(&self, origin: &str, path_query: &str) -> String {
@@ -182,9 +199,14 @@ impl Client {
     }
 }
 
-fn read_reply(resp: std::result::Result<Response<ureq::Body>, ureq::Error>) -> Result<Vec<u8>> {
-    let net = |e: &dyn std::fmt::Display| Error::Network(e.to_string());
-    let mut resp = resp.map_err(|e| net(&e))?;
+pub(crate) fn network(e: ureq::Error) -> Error {
+    Error::Network(e.to_string())
+}
+
+pub(crate) fn read_reply(
+    resp: std::result::Result<Response<ureq::Body>, ureq::Error>,
+) -> Result<Vec<u8>> {
+    let mut resp = resp.map_err(network)?;
     let status = resp.status();
     if status.as_u16() >= 400 {
         return Err(Error::Http {
@@ -197,11 +219,11 @@ fn read_reply(resp: std::result::Result<Response<ureq::Body>, ureq::Error>) -> R
         .as_reader()
         .take(MAX_REPLY)
         .read_to_end(&mut out)
-        .map_err(|e| net(&e))?;
+        .map_err(|e| Error::Network(e.to_string()))?;
     Ok(out)
 }
 
-fn parse_json(raw: &[u8]) -> Result<Value> {
+pub(crate) fn parse_json(raw: &[u8]) -> Result<Value> {
     serde_json::from_slice::<serde_json::Value>(raw)
         .map(Value::from)
         .map_err(|_| {

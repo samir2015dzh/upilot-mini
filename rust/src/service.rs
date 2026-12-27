@@ -87,22 +87,20 @@ pub fn run(
         let mut upload = UploadSettings::new(cfg);
         // 模拟的命中并没有真的传上去，绝不能照设置删掉源文件
         upload.delete_after &= !dry_run;
+        upload.notify.enabled &= !dry_run;
         upload
     };
     if dry_run {
         warn!(target: LOG, "dry-run 模式：不联网、不消耗流量、不删文件，只验证扫描/去重/SHA1/目录映射/状态机");
     }
     let mut upload = upload_settings(&cfg);
-    if !dry_run && cfg.flag("notify.enabled") {
-        warn!(target: LOG, "Rust 版还没有通知，这项设置暂时不起作用");
-    }
     if !dry_run && upload.cleanup && !cfg.flag("upload.cleanup_dry_run") {
         warn!(target: LOG, "Rust 版的洗版清理目前只演练：会记下本该清掉哪些旧版，不会真的删除云端文件");
     }
 
     let backup_path = format!("{}.bak", cfg.text("state.db"));
     let uploader = Uploader::start(upload.clone(), store.clone());
-    let simulated = dry_run.then(|| Arc::new(Simulated::default()));
+    let simulated = dry_run.then(|| Arc::new(Simulated::new(upload.part_size)));
     let reconnect = |cfg: &Config, upload: &UploadSettings| {
         let cookie = cfg.text("p115.cookie");
         let cloud: Option<Arc<dyn Cloud>> = match (&simulated, cookie.trim()) {

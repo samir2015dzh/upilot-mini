@@ -11,7 +11,6 @@ const RELOAD: [&str; 2] = ["p115.cookie", "p115.app"];
 const RELOAD_SECTIONS: [&str; 3] = ["notify.", "upload.", "retry."];
 /// 改了要重启才生效
 const RESTART: [&str; 4] = ["http.enabled", "http.host", "http.port", "log_level"];
-pub const NO_UPLOAD: &str = "Rust 版还不支持普通上传，上传模式只能选「仅秒传」";
 
 /// 保存的结果。
 #[derive(Debug, Default)]
@@ -40,9 +39,6 @@ pub fn apply(cfg: &mut Config, values: &Map, clear: &[String]) -> Result<Applied
                 _ => continue, // 密钥留空表示不改
             }
         };
-        if key == "upload.mode" && new.as_str() == Some("rapid_then_upload") {
-            return Err(NO_UPLOAD.into()); // 存下去的话，下次就启动不了了
-        }
         staged.push((key, new));
     }
     let mut out = Applied::default();
@@ -200,15 +196,14 @@ fn map_text(cfg: &Config, key: &str) -> String {
 
 /// 按当前情况补一句说明，免得在不起作用的项上白折腾。
 fn add_note(cfg: &Config, key: &str, item: &mut JsonMap<String, Json>) {
+    let rapid_only = cfg.text("upload.mode") == "rapid_only";
     let note = match key {
-        "upload.small_file_mb" | "retry.max_hours" => {
+        "upload.small_file_mb" | "retry.max_hours" if rapid_only => {
             item.insert("inactive".into(), true.into());
             "当前为「仅秒传」模式，此项不生效"
         }
-        "upload.mode" => "Rust 版目前只支持「仅秒传」",
         "upload.cleanup_previous_versions" => "Rust 版目前只演练：记下本该清掉哪些，不会真的删除",
-        "notify.enabled" if cfg.flag(key) => "Rust 版还没有通知，目前不会发送",
-        "notify.on" if cfg.text(key) == "uploaded" => {
+        "notify.on" if rapid_only && cfg.text(key) == "uploaded" => {
             "「仅秒传」模式不会普通上传，选此项将收不到通知"
         }
         "notify.url" if cfg.flag("notify.enabled") && cfg.text(key).is_empty() => {
@@ -241,9 +236,6 @@ mod tests {
             "扫描间隔：最小 2"
         );
         assert_eq!(cfg.root(), &before);
-
-        let mode = Map(vec![("upload.mode".into(), s("rapid_then_upload"))]);
-        assert_eq!(apply(&mut cfg, &mode, &[]).unwrap_err(), NO_UPLOAD);
 
         let values = Map(values.0[..1].to_vec());
         let done = apply(&mut cfg, &values, &[]).unwrap();

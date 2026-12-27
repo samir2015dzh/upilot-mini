@@ -1,6 +1,7 @@
 //! 单个文件的流程：等稳定 → 算 SHA1 → 秒传；没命中就排队，过一阵再问。对应 `app/uploader.py`。
 //!
-//! 目前只有「仅秒传」模式，任何情况下都不会真的上传文件内容。
+//! 「仅秒传」模式一直问下去，任何情况下都不会真的上传文件内容。
+//! 「秒传优先」模式里，小文件没命中、或者问够了次数，就转普通上传（`Uploader::upload`）。
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -14,9 +15,10 @@ use serde_json::{Value as Json, json};
 
 use crate::cleanup::SweepState;
 use crate::cloud::{Cloud, base_name, upload_target};
-use crate::config::UploadSettings;
+use crate::config::{GIB, UploadSettings};
 use crate::digest::{matches, same_file, sha1_of, stat};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, Stage};
+use crate::notify::Via;
 use crate::scanner::still_writing;
 use crate::store::{Record, Store, now};
 
@@ -30,6 +32,8 @@ const RATE_LIMIT_CAP: f64 = 3600.0;
 const OFFLINE: [&str; 2] = ["待处理", "处理中"];
 /// 连续异常这么多次才标成「错误」
 const MAX_ERRORS: u32 = 3;
+/// 同时发几条通知。对方建 strm、刮削时回得慢，一条条排队会越积越多
+const NOTIFIERS: usize = 4;
 /// 每轮每个状态最多派发多少个
 const DISPATCH_LIMIT: usize = 100;
 
@@ -66,6 +70,10 @@ pub(crate) struct Shared {
     pub(crate) stopping: bool,
     pub(crate) sweep: SweepState,
     cfg: Arc<UploadSettings>,
+    /// 等着发的通知：(本地路径, 云端路径, 怎么传的)，和正在发的条数
+    notes: VecDeque<(String, String, Via)>,
+    notifying: usize,
+    notifiers: usize,
     /// 工作线程总数和正在干活的个数。并发数调小后多出来的线程只是闲着
     workers: usize,
     busy: usize,
@@ -130,6 +138,11 @@ impl Uploader {
             let up = self.clone();
             thread::spawn(move || up.work());
         }
+        while cfg.notify.enabled && s.notifiers < NOTIFIERS {
+            s.notifiers += 1;
+            let up = self.clone();
+            thread::spawn(move || up.send_notes());
+        }
         s.cfg = Arc::new(cfg);
         self.wake.notify_all();
     }
@@ -179,7 +192,7 @@ impl Uploader {
         std::mem::take(&mut self.shared().summary)
     }
 
-    /// 不再开始新文件，等正在处理的做完。返回到时间还没做完的个数，
+    /// 不再开始新文件，等正在处理的做完、排着的通知发完。返回到时间还没做完的文件数，
     /// 它们的状态都已落库，下次启动会接着做。
     pub fn stop(&self, grace: Duration) -> usize {
         let deadline = Instant::now() + grace;
@@ -189,7 +202,7 @@ impl Uploader {
             s.active.remove(&path);
         }
         self.wake.notify_all();
-        while !s.active.is_empty() {
+        while !s.active.is_empty() || !s.notes.is_empty() || s.notifying > 0 {
             let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
@@ -260,7 +273,8 @@ impl Uploader {
                 }
                 if s.active.insert(path.clone()) {
                     s.queue.push_back(path);
-                    self.wake.notify_one();
+                    // 发通知的线程也等在这里，只叫醒一个的话可能叫错
+                    self.wake.notify_all();
                 }
             }
         }
@@ -305,6 +319,34 @@ impl Uploader {
         }
     }
 
+    /// 发通知的线程。退出时也把排着的发完，由 `stop` 限定最多等多久。
+    fn send_notes(&self) {
+        loop {
+            let (path, cloud_path, via, cfg) = {
+                let mut s = self.shared();
+                loop {
+                    if let Some((path, cloud_path, via)) = s.notes.pop_front() {
+                        s.notifying += 1;
+                        break (path, cloud_path, via, s.cfg.clone());
+                    }
+                    if s.stopping {
+                        return;
+                    }
+                    s = self.wake.wait(s).unwrap();
+                }
+            };
+            let note = match cfg.notify.send(&cloud_path, via) {
+                Ok(info) => format!("｜已通知下游（{info}）"),
+                Err(why) => format!("｜通知下游失败：{why}"),
+            };
+            if let Err(e) = self.store.add_note(&path, &note) {
+                warn!(target: LOG, "通知结果没写进库：{path}：{e}");
+            }
+            self.shared().notifying -= 1;
+            self.wake.notify_all();
+        }
+    }
+
     fn on_error(&self, path: &str, e: &Error) -> Result<()> {
         if e.is_auth() {
             return self.on_auth_failure(path, e);
@@ -312,7 +354,10 @@ impl Uploader {
         if e.is_rate_limited() {
             return self.on_rate_limited(path, e);
         }
-        if e.is_soft_busy() || e.is_unreachable() {
+        if e.stage() == Some(Stage::Moving) {
+            self.shared().errors.remove(path);
+        }
+        if e.stage() != Some(Stage::Stuck) && (e.is_soft_busy() || e.is_unreachable()) {
             return self.defer(path, e);
         }
         // 一次异常就停太狠，不停又会每轮都重试：退避几次，连续失败才标「错误」
@@ -456,7 +501,9 @@ impl Uploader {
     fn defer(&self, path: &str, e: &Error) -> Result<()> {
         let wait = 60.0 + fastrand::f64() * 30.0;
         let secs = wait as i64;
-        let why = if e.is_unreachable() {
+        let why = if e.stage() == Some(Stage::Moving) {
+            "上传中断（会接着传）"
+        } else if e.is_unreachable() {
             "连不上 115"
         } else {
             "115 正忙"
@@ -474,8 +521,8 @@ impl Uploader {
         )
     }
 
-    /// 秒传请求得到了正常回答，说明登录有效、也没在限流。
-    fn on_answer(&self, hit: bool) {
+    /// 115 正常回答了，说明登录有效、也没在限流。
+    fn reopen(&self) {
         let mut s = self.shared();
         if s.auth_fail.take().is_some() {
             info!(target: LOG, "115 登录已恢复");
@@ -483,8 +530,6 @@ impl Uploader {
         if s.rate_limit.take().is_some() {
             info!(target: LOG, "115 访问限制已解除，继续秒传");
         }
-        s.summary.checked += 1;
-        s.summary.hit += u32::from(hit);
     }
 
     // ---------- 单个文件 ----------
@@ -502,7 +547,7 @@ impl Uploader {
         if !Path::new(path).exists() {
             return self.set(path, &[("status", &"错误"), ("message", &"源文件已不存在")]);
         }
-        if rec.status == "待上传" {
+        if rec.status == "待上传" && !self.cfg().allow_upload {
             info!(target: LOG, "纯秒传：把「待上传」拉回重试队列：{}", base_name(path));
             return self.retry_at(path, now(), "纯秒传模式：不走普通上传，回到秒传重试队列");
         }
@@ -516,7 +561,7 @@ impl Uploader {
         if self.hold(path)? {
             return Ok(());
         }
-        self.rapid(&rec, &sha1, cloud)?;
+        self.transfer(&rec, &sha1, cloud)?;
         self.shared().errors.remove(path);
         Ok(())
     }
@@ -555,23 +600,27 @@ impl Uploader {
         }
     }
 
-    fn rapid(&self, rec: &Record, sha1: &str, cloud: &dyn Cloud) -> Result<()> {
+    /// 秒传；没命中又该普通上传时接着传。
+    fn transfer(&self, rec: &Record, sha1: &str, cloud: &dyn Cloud) -> Result<()> {
         let (path, name) = (rec.path.as_str(), base_name(&rec.path));
         let cfg = self.cfg();
         let dir = upload_target(path, &cfg);
-        let dir_id = cloud.ensure_dir(&dir)?;
-        self.set(
-            path,
-            &[
-                ("target_dir", &dir),
-                ("pid", &dir_id),
-                ("status", &"秒传中"),
-            ],
-        )?;
-        let hit = match cloud.rapid(path, rec.size, sha1, dir_id) {
+        let mut dir_id = cloud.ensure_dir(&dir)?;
+        self.set(path, &[("target_dir", &dir), ("pid", &dir_id)])?;
+        // 传到一半断掉的直接续传：云端只有半份，再问秒传必然不命中，白等好几轮
+        if cfg.allow_upload
+            && rec.breakpoint.is_some()
+            && ["上传中", "待重试"].contains(&rec.status.as_str())
+        {
+            info!(target: LOG, "恢复被打断的分块上传（断点续传）：{name}");
+            return self.upload(rec, sha1, &dir, dir_id, cloud);
+        }
+        self.set(path, &[("status", &"秒传中")])?;
+        let answer = cloud.rapid(path, rec.size, sha1, dir_id);
+        let answer = match answer {
             Ok(r) => {
-                self.on_answer(r.hit);
-                r.hit.then_some(r.file_id)
+                self.reopen();
+                if r.hit { Ok(r.file_id) } else { Err(r.reason) }
             }
             // 这几种都不是「没命中」，不能推高重试次数，交给 on_error 分别处理
             Err(e)
@@ -583,34 +632,107 @@ impl Uploader {
                 let text = e.to_string();
                 if text.contains("10014") || text.contains("目录不存在") {
                     cloud.forget_dir(&dir);
-                    self.set(path, &[("pid", &cloud.ensure_dir(&dir)?)])?;
+                    dir_id = cloud.ensure_dir(&dir)?;
+                    self.set(path, &[("pid", &dir_id)])?;
                 } else {
                     warn!(target: LOG, "秒传请求失败，按没命中处理：{name}：{text}");
                 }
-                self.shared().summary.checked += 1;
-                None
+                Err(text)
             }
         };
-        let Some(file_id) = hit else {
-            return self.on_miss(rec);
-        };
+        {
+            let mut s = self.shared();
+            s.summary.checked += 1;
+            s.summary.hit += u32::from(answer.is_ok());
+        }
+        match answer {
+            Ok(file_id) => self.finish(rec, &dir, dir_id, &file_id, Via::Rapid, cloud),
+            Err(why) if self.on_miss(rec, &why)? => self.upload(rec, sha1, &dir, dir_id, cloud),
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// 普通上传：真的把文件内容传上去。
+    fn upload(
+        &self,
+        rec: &Record,
+        sha1: &str,
+        dir: &str,
+        dir_id: i64,
+        cloud: &dyn Cloud,
+    ) -> Result<()> {
+        let (path, name) = (rec.path.as_str(), base_name(&rec.path));
+        let cfg = self.cfg();
+        if !cfg.allow_upload {
+            // 刚刚改成了「仅秒传」
+            info!(target: LOG, "仅秒传模式，不普通上传：{name}");
+            let message = "纯秒传模式：不走普通上传，回到秒传重试队列";
+            return self.retry_at(path, now() + cfg.retry_interval as f64, message);
+        }
+        if cfg.max_bytes > 0 && rec.size > cfg.max_bytes {
+            // 传多少都会在最后被拒，别白占上行
+            let (gb, max) = (rec.size as f64 / GIB, cfg.max_bytes as f64 / GIB);
+            warn!(target: LOG, "不普通上传（超过 115 单文件上限 {max:.0} GiB）：{name}（{gb:.1} GiB）");
+            let message = format!(
+                "文件 {gb:.1} GiB，超过普通上传上限 {max:.0} GiB（115 单文件限制），已跳过；秒传不受此限"
+            );
+            return self.set(path, &[("status", &"错误"), ("message", &message)]);
+        }
+        self.set(path, &[("status", &"上传中"), ("message", &"分块上传中")])?;
+        match cloud.upload(rec, sha1, dir_id) {
+            Ok(file_id) => {
+                self.reopen();
+                self.finish(rec, dir, dir_id, &file_id, Via::Upload, cloud)
+            }
+            // 传的过程中文件被换掉了：旧内容的断点没有意义
+            Err(_) if !same_file(path, rec) => self.requeue_changed(path),
+            Err(e) => {
+                warn!(target: LOG, "分块上传失败（断点已保留，将退避后续传）：{path}：{}", e.detail());
+                Err(e)
+            }
+        }
+    }
+
+    /// 文件已经在网盘里了：记下来，然后通知、洗版、删本地源文件。
+    fn finish(
+        &self,
+        rec: &Record,
+        dir: &str,
+        dir_id: i64,
+        file_id: &str,
+        via: Via,
+        cloud: &dyn Cloud,
+    ) -> Result<()> {
+        let (path, name) = (rec.path.as_str(), base_name(&rec.path));
         if !same_file(path, rec) {
-            // 命中的是旧内容。写成「已上传」的话，新内容就永远不会再处理了
+            // 传上去的是旧内容。写成「已上传」的话，新内容就永远不会再处理了
             return self.requeue_changed(path);
         }
-        let message = format!("秒传命中 → {dir}");
+        let (mode, message) = match via {
+            Via::Rapid => ("rapid", format!("秒传命中 → {dir}")),
+            Via::Upload => ("normal", format!("分块上传完成 → {dir}")),
+        };
         self.set(
             path,
             &[
                 ("status", &"已上传"),
                 ("progress", &100.0),
                 ("file_id", &file_id),
-                ("upload_mode", &"rapid"),
+                ("upload_mode", &mode),
                 ("message", &message),
             ],
         )?;
-        info!(target: LOG, "秒传命中：{name} → {dir}（未消耗上行流量）");
-        if let Err(e) = self.clean_after_upload(path, &dir, dir_id, &file_id, cloud) {
+        match via {
+            Via::Rapid => info!(target: LOG, "秒传命中：{name} → {dir}（未消耗上行流量）"),
+            Via::Upload => info!(target: LOG, "分块上传完成：{name} → {dir}"),
+        }
+        if self.cfg().notify.wants(via) {
+            let cloud_path = format!("{}/{name}", dir.trim_end_matches('/'));
+            let mut s = self.shared();
+            s.notes.push_back((path.into(), cloud_path, via));
+            self.wake.notify_all();
+        }
+        if let Err(e) = self.clean_after_upload(path, dir, dir_id, file_id, cloud) {
             warn!(target: LOG, "洗版记录没写进库（不影响上传）：{name}：{e}");
         }
         if self.cfg().delete_after
@@ -621,7 +743,16 @@ impl Uploader {
         Ok(())
     }
 
-    fn on_miss(&self, rec: &Record) -> Result<()> {
+    /// 没命中：排队等下次再问，或者转普通上传。返回 true 表示现在就该普通上传。
+    fn on_miss(&self, rec: &Record, why: &str) -> Result<bool> {
+        let cfg = self.cfg();
+        let name = base_name(&rec.path);
+        if cfg.allow_upload && (rec.size as f64) < cfg.small_bytes {
+            let message = format!("秒传未命中（{why}），小文件直接上传");
+            self.set(&rec.path, &[("status", &"待上传"), ("message", &message)])?;
+            info!(target: LOG, "秒传未命中，小文件直接上传：{name}");
+            return Ok(true);
+        }
         // 重新读：处理期间用户可能点了「重新排队」把次数清零
         let cur = self.store.get(&rec.path)?;
         let cur = cur.as_ref().unwrap_or(rec);
@@ -630,14 +761,33 @@ impl Uploader {
             .first_failed_at
             .filter(|t| *t != 0.0)
             .unwrap_or_else(now);
-        let cfg = self.cfg();
-        let wait = if count <= cfg.retry_max_count {
+        let hours = (now() - first) / 3600.0;
+        if cfg.allow_upload && (count > cfg.retry_max_count || hours >= cfg.retry_max_hours) {
+            let tried = count - 1;
+            let message = format!("秒传重试耗尽（{tried} 次 / {hours:.1}h），转普通上传");
+            self.set(
+                &rec.path,
+                &[
+                    ("status", &"待上传"),
+                    ("retry_count", &count),
+                    ("first_failed_at", &first),
+                    ("message", &message),
+                ],
+            )?;
+            info!(target: LOG, "秒传重试耗尽，转普通上传：{name}");
+            return Ok(true);
+        }
+        let wait = if cfg.allow_upload || count <= cfg.retry_max_count {
             cfg.retry_interval
         } else {
             cfg.long_wait(now() - first)
         };
         let text = wait_text(wait as f64);
-        let message = format!("云端还没有相同文件，约 {text}后再问（不会真上传，已问 {count} 次）");
+        let message = if cfg.allow_upload {
+            format!("第 {count} 次重试已排入队列（只重发校验请求）")
+        } else {
+            format!("云端还没有相同文件，约 {text}后再问（不会真上传，已问 {count} 次）")
+        };
         self.set(
             &rec.path,
             &[
@@ -654,8 +804,8 @@ impl Uploader {
         } else {
             Level::Debug
         };
-        log!(target: LOG, level, "纯秒传：未命中，约 {text} 后第 {count} 次校验：{}", base_name(&rec.path));
-        Ok(())
+        log!(target: LOG, level, "秒传未命中，约 {text} 后第 {count} 次校验：{name}");
+        Ok(false)
     }
 
     /// 处理期间文件被换掉了：清掉旧内容留下的一切，当作新文件重新排队。
@@ -719,14 +869,8 @@ impl Uploader {
         }
         fs::remove_file(&real)?;
         info!(target: LOG, "已删除本地源文件：{path}");
-        let old = self.store.get(path)?.map(|r| r.message).unwrap_or_default();
-        self.store.set(
-            path,
-            &[
-                ("source_deleted", &1),
-                ("message", &format!("{old}｜已删除本地源文件")),
-            ],
-        )?;
+        self.store.set(path, &[("source_deleted", &1)])?;
+        self.store.add_note(path, "｜已删除本地源文件")?;
         Ok(())
     }
 }
@@ -741,11 +885,25 @@ mod tests {
     use std::path::PathBuf;
 
     type Reply = Box<dyn Fn(&str) -> Result<Rapid> + Send + Sync>;
+    type Upload = Box<dyn Fn(&Record) -> Result<()> + Send + Sync>;
 
     /// 记下问过哪些文件，按给定的函数回答。
     struct Fake {
         reply: Reply,
         asked: Mutex<Vec<String>>,
+        upload: Upload,
+        uploaded: Mutex<Vec<String>>,
+    }
+
+    impl Fake {
+        fn new(reply: impl Fn(&str) -> Result<Rapid> + Send + Sync + 'static) -> Self {
+            Self {
+                reply: Box::new(reply),
+                asked: Mutex::default(),
+                upload: Box::new(|_| panic!("这里不该普通上传")),
+                uploaded: Mutex::default(),
+            }
+        }
     }
 
     impl Cloud for Fake {
@@ -762,6 +920,13 @@ mod tests {
         fn rapid(&self, path: &str, _: i64, _: &str, _: i64) -> Result<Rapid> {
             self.asked.lock().unwrap().push(base_name(path).into());
             (self.reply)(path)
+        }
+        fn upload(&self, rec: &Record, _: &str, _: i64) -> Result<String> {
+            self.uploaded
+                .lock()
+                .unwrap()
+                .push(base_name(&rec.path).into());
+            (self.upload)(rec).map(|()| "u".into())
         }
     }
 
@@ -828,10 +993,7 @@ mod tests {
             &self,
             reply: impl Fn(&str) -> Result<Rapid> + Send + Sync + 'static,
         ) -> Arc<Fake> {
-            let fake = Arc::new(Fake {
-                reply: Box::new(reply),
-                asked: Mutex::default(),
-            });
+            let fake = Arc::new(Fake::new(reply));
             self.up.connect(Some(fake.clone()));
             fake
         }
@@ -905,10 +1067,7 @@ mod tests {
             assert_eq!(fake.asked.lock().unwrap().len(), asked, "没到试探时间");
 
             // 换掉回答但保留断路器，再把试探时间拨到现在
-            let fake = Arc::new(Fake {
-                reply: Box::new(|_| answer(true)),
-                asked: Mutex::default(),
-            });
+            let fake = Arc::new(Fake::new(|_| answer(true)));
             {
                 let mut s = b.up.shared();
                 s.cloud = Some(fake.clone());
@@ -986,6 +1145,9 @@ mod tests {
             fn rapid(&self, _: &str, _: i64, _: &str, _: i64) -> Result<Rapid> {
                 unreachable!()
             }
+            fn upload(&self, _: &Record, _: &str, _: i64) -> Result<String> {
+                unreachable!()
+            }
         }
         b.up.connect(Some(Arc::new(Broken)));
         for _ in 0..3 {
@@ -1023,6 +1185,140 @@ mod tests {
         assert!(fake.asked.lock().unwrap().len() <= 2);
         for f in ["a", "b", "c", "d"] {
             assert_ne!(b.status(f), "秒传中", "{f} 没做完就退出了");
+        }
+    }
+
+    impl Bench {
+        /// 换成「秒传优先，超时后普通上传」，秒传一律不命中，普通上传按 `upload` 回答。
+        fn allow_upload(
+            &self,
+            small: f64,
+            upload: impl Fn(&Record) -> Result<()> + Send + Sync + 'static,
+        ) -> Arc<Fake> {
+            self.up.configure(UploadSettings {
+                allow_upload: true,
+                small_bytes: small,
+                retry_max_hours: 12.0,
+                ..(*self.up.cfg()).clone()
+            });
+            let mut fake = Fake::new(|_| answer(false));
+            fake.upload = Box::new(upload);
+            let fake = Arc::new(fake);
+            self.up.connect(Some(fake.clone()));
+            fake
+        }
+
+        fn row(&self, name: &str) -> (String, i64) {
+            let r = self.get(name);
+            (r.status, r.retry_count)
+        }
+    }
+
+    #[test]
+    fn small_files_upload_at_once_and_big_ones_after_the_retries() {
+        let b = Bench::new(&["a", "long name"], true);
+        let fake = b.allow_upload(5.0, |_| Ok(()));
+        b.round();
+        assert_eq!(b.status("a"), "已上传");
+        assert!(!b.path("a").exists(), "开了 delete_after_upload");
+        assert_eq!(b.row("long name"), ("待重试".into(), 1));
+        assert_eq!(*fake.uploaded.lock().unwrap(), ["a"]);
+        b.make_due("long name");
+        b.round();
+        let r = b.get("long name");
+        assert_eq!(r.status, "已上传");
+        assert!(r.message.starts_with("分块上传完成 → /T"), "{}", r.message);
+    }
+
+    /// 一块都传不成的，三次就停，不能没完没了地花上行流量；有进展的一直接着传。
+    #[test]
+    fn stuck_uploads_give_up_but_moving_ones_go_on() {
+        for (stage, last) in [(Stage::Stuck, "错误"), (Stage::Moving, "待重试")] {
+            let b = Bench::new(&["a"], true);
+            let e = move || Error::upload(stage, Error::Network("断了".into()));
+            let fake = b.allow_upload(5.0, move |_| Err(e()));
+            for _ in 0..5 {
+                b.round();
+                b.make_due("a");
+            }
+            assert_eq!(b.status("a"), last, "{stage:?}");
+            let times = if stage == Stage::Stuck { 3 } else { 5 };
+            assert_eq!(fake.uploaded.lock().unwrap().len(), times, "{stage:?}");
+            assert!(b.path("a").exists());
+        }
+    }
+
+    #[test]
+    fn login_failure_while_uploading_pauses_everything() {
+        let b = Bench::new(&["a"], false);
+        b.allow_upload(5.0, |_| Err(Error::upload(Stage::Stuck, api_error(99))));
+        b.round();
+        assert_eq!(b.row("a"), ("待重试".into(), 0));
+        assert!(!b.up.auth_status().is_null());
+    }
+
+    /// 上传期间文件被换掉：不管传没传成，都按新内容重来，不能删。
+    #[test]
+    fn replaced_during_upload_is_requeued_not_deleted() {
+        for ok in [true, false] {
+            let b = Bench::new(&["a"], true);
+            b.allow_upload(5.0, move |r| {
+                fs::write(&r.path, "新的内容").unwrap();
+                match ok {
+                    true => Ok(()),
+                    false => Err(Error::upload(Stage::Stuck, Error::Other("坏了".into()))),
+                }
+            });
+            b.round();
+            assert_eq!(b.row("a"), ("待处理".into(), 0));
+            assert!(b.path("a").exists());
+        }
+    }
+
+    #[test]
+    fn too_big_for_115_is_not_uploaded() {
+        let b = Bench::new(&["a", "long name"], false);
+        let fake = b.allow_upload(100.0, |_| Ok(()));
+        b.up.configure(UploadSettings {
+            max_bytes: 5,
+            ..(*b.up.cfg()).clone()
+        });
+        b.round();
+        assert_eq!([b.status("a"), b.status("long name")], ["已上传", "错误"]);
+        assert_eq!(*fake.uploaded.lock().unwrap(), ["a"]);
+    }
+
+    /// 秒传请求发出后改成「仅秒传」：没命中也不能再普通上传。
+    #[test]
+    fn switching_to_rapid_only_takes_effect_before_uploading() {
+        let b = Bench::new(&["a"], false);
+        b.allow_upload(100.0, |_| panic!("已经改成仅秒传了"));
+        let up = Arc::downgrade(&b.up);
+        b.connect(move |_| {
+            let up = up.upgrade().unwrap();
+            up.configure(UploadSettings {
+                allow_upload: false,
+                ..(*up.cfg()).clone()
+            });
+            answer(false)
+        });
+        b.round();
+        assert_eq!(b.status("a"), "待重试");
+        // 切换前留下的「待上传」和断点，也只问秒传
+        let path = b.path("a");
+        let path = path.to_str().unwrap();
+        for status in ["待上传", "上传中", "待重试"] {
+            let point = [
+                ("upload_id", "u"),
+                ("upload_oss_url", "x"),
+                ("upload_callback", "{}"),
+            ];
+            let mut columns: Vec<(&str, &dyn rusqlite::ToSql)> = vec![("status", &status)];
+            columns.extend(point.iter().map(|(k, v)| (*k, v as &dyn rusqlite::ToSql)));
+            columns.push(("next_retry_at", &0.0));
+            b.up.store.set(path, &columns).unwrap();
+            b.round();
+            assert_eq!(b.status("a"), "待重试", "{status}");
         }
     }
 }

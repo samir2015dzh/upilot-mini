@@ -71,14 +71,36 @@ pub struct Record {
     pub retry_count: i64,
     pub first_failed_at: Option<f64>,
     pub message: String,
+    /// 上次没传完的普通上传
+    pub breakpoint: Option<Breakpoint>,
+}
+
+/// 普通上传的断点，几项都有才算数。
+#[derive(Clone, Debug)]
+pub struct Breakpoint {
+    pub upload_id: String,
+    pub url: String,
+    /// 115 给的回调信息，JSON
+    pub callback: String,
+    pub part_size: i64,
 }
 
 impl Record {
     const COLUMNS: &str = "path, size, mtime, ino, sha1, status, stable_count, retry_count, \
-                           first_failed_at, COALESCE(message, '')";
+                           first_failed_at, COALESCE(message, ''), COALESCE(upload_id, ''), \
+                           COALESCE(upload_oss_url, ''), COALESCE(upload_callback, ''), \
+                           COALESCE(upload_partsize, 0)";
 
     fn read(r: &Row) -> Result<Self> {
+        let point = Breakpoint {
+            upload_id: r.get(10)?,
+            url: r.get(11)?,
+            callback: r.get(12)?,
+            part_size: r.get(13)?,
+        };
+        let whole = [&point.upload_id, &point.url, &point.callback];
         Ok(Self {
+            breakpoint: whole.iter().all(|s| !s.is_empty()).then_some(point),
             path: r.get(0)?,
             size: r.get(1)?,
             mtime: r.get(2)?,
@@ -267,6 +289,18 @@ impl Store {
                 names.join(", ")
             ))?
             .execute(&args[..])?;
+        Ok(())
+    }
+
+    /// 在已上传的记录后面补一句说明。通知和删源文件可能同时要补，所以一条语句写完；
+    /// 文件这时已经换了新内容、重新排队的话就不补。
+    pub fn add_note(&self, path: &str, note: &str) -> Result<()> {
+        self.db()
+            .prepare_cached(
+                "UPDATE files SET message=COALESCE(message, '')||?, updated_at=? \
+                 WHERE path=? AND status='已上传'",
+            )?
+            .execute(params![note, now(), path])?;
         Ok(())
     }
 

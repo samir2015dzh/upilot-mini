@@ -193,6 +193,15 @@ impl Store {
         )
     }
 
+    /// 跳过稳定等待，马上可以处理。
+    pub fn mark_ready(&self, path: &str) -> Result<usize> {
+        self.update(
+            "UPDATE files SET stable_count=999, message='界面触发立即上传', updated_at=? \
+             WHERE path=? AND status IN ('待处理', '待秒传', '待上传', '错误', '待重试')",
+            params![now(), path],
+        )
+    }
+
     /// 删掉记录，文件不动，下次扫描会重新入队。
     pub fn forget(&self, path: &str) -> Result<usize> {
         self.update("DELETE FROM files WHERE path=?", [path])

@@ -17,12 +17,13 @@ use upilot_mini::{logging, scanner, service};
 
 const USAGE: &str = "\
 用法：
-  upilot-mini [run]            监控目录并秒传（只秒传，不会真的上传）
+  upilot-mini [run]            监控目录，自动传到 115
   upilot-mini [run] --dry-run  离线自检：不联网，模拟 115，也不改动真实的状态库和文件
+  upilot-mini login            扫码登录，把 cookie 写进配置文件
   upilot-mini scan-once        只扫一遍目录后退出
   upilot-mini healthcheck      检查正在运行的服务是否正常，给容器用
 
-Rust 版还在移植中：没有扫码登录和通知，洗版清理只演练不删除。";
+Rust 版还在移植中：洗版清理只演练不删除。";
 
 /// (退出码, 说明)。配置问题是 2，与 Python 版相同。
 type Failure = (u8, String);
@@ -33,6 +34,7 @@ fn main() -> ExitCode {
     let result = match args[..] {
         [] | ["run"] => run(false),
         ["--dry-run"] | ["run", "--dry-run"] | ["--dry-run", "run"] => run(true),
+        ["login"] => login(),
         ["scan-once"] => scan_once(),
         ["healthcheck"] => healthcheck(),
         ["-h" | "--help"] => {
@@ -70,6 +72,11 @@ fn load() -> Result<(Config, String), Failure> {
 
 fn db_error(db: &str, e: impl std::fmt::Display) -> Failure {
     (1, format!("状态库 {db} 出错：{e}"))
+}
+
+fn login() -> Result<(), Failure> {
+    let cfg = Config::load().map_err(|e| (2, e))?;
+    upilot_mini::login::run(&cfg, &Client::new("")).map_err(|e| (1, e))
 }
 
 fn scan_once() -> Result<(), Failure> {
@@ -117,11 +124,6 @@ fn check_health(port: &str) -> std::io::Result<String> {
 
 fn run(dry_run: bool) -> Result<(), Failure> {
     let (cfg, db) = load()?;
-    if cfg.text("upload.mode").trim().to_lowercase() == "rapid_then_upload" {
-        let msg = "Rust 版还不支持普通上传（upload.mode: rapid_then_upload）。\n\
-                   请继续用 Python 版，或把 upload.mode 改成 rapid_only。";
-        return Err((2, msg.into()));
-    }
     let stop = Arc::new(AtomicBool::new(false));
     for sig in [SIGTERM, SIGINT] {
         signal_hook::flag::register(sig, stop.clone())

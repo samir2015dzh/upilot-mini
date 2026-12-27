@@ -519,7 +519,7 @@ mod tests {
     use super::*;
     use crate::cloud::Rapid;
     use crate::config::UploadSettings;
-    use crate::store::{FileStat, ScanBatch};
+    use crate::store::{FileStat, Record, ScanBatch};
     use std::sync::Mutex;
 
     type Listing = Box<dyn Fn(i64) -> Result<Vec<Entry>> + Send + Sync>;
@@ -542,6 +542,9 @@ mod tests {
             (self.listing)(id)
         }
         fn rapid(&self, _: &str, _: i64, _: &str, _: i64) -> Result<Rapid> {
+            unreachable!()
+        }
+        fn upload(&self, _: &Record, _: &str, _: i64) -> Result<String> {
             unreachable!()
         }
     }
