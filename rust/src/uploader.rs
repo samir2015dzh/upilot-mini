@@ -10,6 +10,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use log::{Level, error, info, log, warn};
+use serde_json::{Value as Json, json};
 
 use crate::cleanup::SweepState;
 use crate::cloud::{Cloud, base_name, upload_target};
@@ -35,6 +36,9 @@ const DISPATCH_LIMIT: usize = 100;
 /// 登录失效或限流时合上的断路器：全体暂停联网，到时间只放一个文件去试探。
 #[derive(Clone)]
 struct Gate {
+    /// 什么时候开始的，和 115 给的原因，面板上显示用
+    since: f64,
+    message: String,
     next_probe: f64,
     /// 被放行去试探的文件
     probe: Option<String>,
@@ -61,10 +65,13 @@ pub(crate) struct Shared {
     pub(crate) cloud: Option<Arc<dyn Cloud>>,
     pub(crate) stopping: bool,
     pub(crate) sweep: SweepState,
+    cfg: Arc<UploadSettings>,
+    /// 工作线程总数和正在干活的个数。并发数调小后多出来的线程只是闲着
+    workers: usize,
+    busy: usize,
 }
 
 pub struct Uploader {
-    pub(crate) cfg: UploadSettings,
     pub(crate) store: Arc<Store>,
     shared: Mutex<Shared>,
     wake: Condvar,
@@ -106,18 +113,29 @@ fn head(text: String) -> String {
 impl Uploader {
     /// 建好并启动 `upload.concurrency` 个工作线程。
     pub fn start(cfg: UploadSettings, store: Arc<Store>) -> Arc<Self> {
-        let workers = cfg.concurrency;
         let up = Arc::new(Self {
-            cfg,
             store,
             shared: Mutex::default(),
             wake: Condvar::new(),
         });
-        for _ in 0..workers {
-            let up = up.clone();
+        up.configure(cfg);
+        up
+    }
+
+    /// 换成新的设置。正在处理的文件按原来的做完。
+    pub fn configure(self: &Arc<Self>, cfg: UploadSettings) {
+        let mut s = self.shared();
+        while s.workers < cfg.concurrency {
+            s.workers += 1;
+            let up = self.clone();
             thread::spawn(move || up.work());
         }
-        up
+        s.cfg = Arc::new(cfg);
+        self.wake.notify_all();
+    }
+
+    pub(crate) fn cfg(&self) -> Arc<UploadSettings> {
+        self.shared().cfg.clone()
     }
 
     pub(crate) fn shared(&self) -> MutexGuard<'_, Shared> {
@@ -125,11 +143,31 @@ impl Uploader {
     }
 
     /// 换一个 115 客户端（cookie 更新了），并放开断路器，马上重新试。
-    pub fn connect(&self, cloud: Arc<dyn Cloud>) {
+    /// None 是没有 cookie：排着的文件留着，等有了再继续。
+    pub fn connect(&self, cloud: Option<Arc<dyn Cloud>>) {
         let mut s = self.shared();
-        s.cloud = Some(cloud);
+        s.cloud = cloud;
         s.auth_fail = None;
         s.rate_limit = None;
+        self.wake.notify_all();
+    }
+
+    /// 115 登录失效时是开始时间和原因，正常是 null。
+    pub fn auth_status(&self) -> Json {
+        let s = self.shared();
+        let show = |g: &Gate| json!({"since": g.since, "message": g.message});
+        s.auth_fail.as_ref().map_or(Json::Null, show)
+    }
+
+    /// 被 115 限流时还要等多久，正常是 null。
+    pub fn rate_status(&self) -> Json {
+        let s = self.shared();
+        s.rate_limit.as_ref().map_or(Json::Null, |g| {
+            json!({
+                "since": g.since, "message": g.message, "streak": g.streak,
+                "retry_in": (g.next_probe - now()).max(0.0),
+            })
+        })
     }
 
     pub fn connected(&self) -> bool {
@@ -161,6 +199,19 @@ impl Uploader {
     }
 
     // ---------- 调度 ----------
+
+    /// 插到最前面处理。已经在排队的挪到前面，正在处理的不动。
+    pub fn process_first(&self, path: &str) {
+        let mut s = self.shared();
+        let queued = s.queue.iter().position(|p| p == path);
+        if let Some(i) = queued {
+            s.queue.remove(i);
+        } else if !s.active.insert(path.into()) {
+            return;
+        }
+        s.queue.push_front(path.into());
+        self.wake.notify_all();
+    }
 
     /// 把该处理的文件排进队列。中断在任何中间状态的文件都会被重新捡起来。
     pub fn dispatch(&self) -> Result<()> {
@@ -224,20 +275,32 @@ impl Uploader {
                     if s.stopping {
                         return;
                     }
-                    if let Some(cloud) = s.cloud.clone()
+                    if s.busy < s.cfg.concurrency
+                        && let Some(cloud) = s.cloud.clone()
                         && let Some(path) = s.queue.pop_front()
                     {
+                        s.busy += 1;
                         break (path, cloud);
                     }
                     s = self.wake.wait(s).unwrap();
                 }
             };
-            let result = self.process(&path, &*cloud);
-            if let Err(e) = result.or_else(|e| self.on_error(&path, &e)) {
+            let result = self.process(&path, &*cloud).or_else(|e| {
+                let current = self.shared().cloud.clone();
+                if e.is_auth() && !current.is_some_and(|c| Arc::ptr_eq(&c, &cloud)) {
+                    // 请求发出后 cookie 换过了：失效的是旧的，别拿它挡住新的
+                    return self.retry_at(&path, now(), "115 cookie 刚更新，马上再试");
+                }
+                self.on_error(&path, &e)
+            });
+            if let Err(e) = result {
                 // 连出错状态都写不进库：文件留在原状态，下一轮会再捡起来
                 error!(target: LOG, "处理 {path} 出错，且状态没写进库：{e}");
             }
-            self.shared().active.remove(&path);
+            let mut s = self.shared();
+            s.active.remove(&path);
+            s.busy -= 1;
+            drop(s);
             self.wake.notify_all();
         }
     }
@@ -334,35 +397,48 @@ impl Uploader {
 
     fn on_auth_failure(&self, path: &str, e: &Error) -> Result<()> {
         let at = now() + AUTH_PROBE;
-        let gate = Gate {
-            next_probe: at,
-            probe: None,
-            streak: 0,
+        let first = {
+            let mut s = self.shared();
+            let since = s.auth_fail.as_ref().map(|g| g.since);
+            s.auth_fail = Some(Gate {
+                since: since.unwrap_or_else(now),
+                message: head(e.to_string()),
+                next_probe: at,
+                probe: None,
+                streak: 0,
+            });
+            since.is_none()
         };
-        if self.shared().auth_fail.replace(gate).is_none() {
+        if first {
             error!(target: LOG, "115 登录失效（cookie 过期或被踢下线）：{}。已暂停向 115 发请求，\
-                   请更新 cookie；每 {AUTH_PROBE} 秒试探一次", head(e.to_string()));
+                   请在面板「115 账号」更新 cookie；每 {AUTH_PROBE} 秒试探一次", head(e.to_string()));
         }
         self.retry_at(
             path,
             at,
-            "115 登录失效（cookie 过期？）：请更新 cookie；更新后会自动继续，不计入重试次数",
+            "115 登录失效（cookie 过期？）：请在面板「115 账号」更新 cookie；更新后会自动继续，不计入重试次数",
         )
     }
 
     pub(crate) fn on_rate_limited(&self, path: &str, e: &Error) -> Result<()> {
+        let reason = head(e.detail());
         let (streak, wait) = {
             let mut s = self.shared();
-            let streak = s.rate_limit.as_ref().map_or(0, |g| g.streak + 1);
+            let (since, streak) = s
+                .rate_limit
+                .as_ref()
+                .map_or_else(|| (now(), 0), |g| (g.since, g.streak + 1));
             let wait = rate_limit_wait(streak);
             s.rate_limit = Some(Gate {
+                since,
+                message: reason.clone(),
                 next_probe: now() + wait,
                 probe: None,
                 streak,
             });
             (streak, wait)
         };
-        let (mins, reason) = (minutes(wait), head(e.detail()));
+        let mins = minutes(wait);
         if streak == 0 {
             warn!(target: LOG, "115 暂时限制访问（限流或风控）：{reason}。已暂停向 115 发请求，\
                   约 {mins} 分钟后自动再试一次（不算重试次数）");
@@ -430,7 +506,7 @@ impl Uploader {
             info!(target: LOG, "纯秒传：把「待上传」拉回重试队列：{}", base_name(path));
             return self.retry_at(path, now(), "纯秒传模式：不走普通上传，回到秒传重试队列");
         }
-        if rec.status == "待处理" && rec.stable_count < self.cfg.stable_rounds {
+        if rec.status == "待处理" && rec.stable_count < self.cfg().stable_rounds {
             return Ok(());
         }
         let Some((rec, sha1)) = self.prepare(rec)? else {
@@ -481,7 +557,8 @@ impl Uploader {
 
     fn rapid(&self, rec: &Record, sha1: &str, cloud: &dyn Cloud) -> Result<()> {
         let (path, name) = (rec.path.as_str(), base_name(&rec.path));
-        let dir = upload_target(path, &self.cfg);
+        let cfg = self.cfg();
+        let dir = upload_target(path, &cfg);
         let dir_id = cloud.ensure_dir(&dir)?;
         self.set(
             path,
@@ -536,7 +613,7 @@ impl Uploader {
         if let Err(e) = self.clean_after_upload(path, &dir, dir_id, &file_id, cloud) {
             warn!(target: LOG, "洗版记录没写进库（不影响上传）：{name}：{e}");
         }
-        if self.cfg.delete_after
+        if self.cfg().delete_after
             && let Err(e) = self.delete_source(rec)
         {
             warn!(target: LOG, "删除本地源文件失败（不影响上传）：{path}：{e}");
@@ -553,10 +630,11 @@ impl Uploader {
             .first_failed_at
             .filter(|t| *t != 0.0)
             .unwrap_or_else(now);
-        let wait = if count <= self.cfg.retry_max_count {
-            self.cfg.retry_interval
+        let cfg = self.cfg();
+        let wait = if count <= cfg.retry_max_count {
+            cfg.retry_interval
         } else {
-            self.cfg.long_wait(now() - first)
+            cfg.long_wait(now() - first)
         };
         let text = wait_text(wait as f64);
         let message = format!("云端还没有相同文件，约 {text}后再问（不会真上传，已问 {count} 次）");
@@ -625,7 +703,7 @@ impl Uploader {
     /// 只删监控目录里的普通文件，而且必须还是刚才秒传的那份。
     fn delete_source(&self, rec: &Record) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let path = rec.path.as_str();
-        let root = fs::canonicalize(&self.cfg.source)?;
+        let root = fs::canonicalize(&self.cfg().source)?;
         let real = fs::canonicalize(path)?;
         if real == root || !real.starts_with(&root) {
             warn!(target: LOG, "不删（不在监控目录内）：{path}");
@@ -754,7 +832,7 @@ mod tests {
                 reply: Box::new(reply),
                 asked: Mutex::default(),
             });
-            self.up.connect(fake.clone());
+            self.up.connect(Some(fake.clone()));
             fake
         }
 
@@ -909,7 +987,7 @@ mod tests {
                 unreachable!()
             }
         }
-        b.up.connect(Arc::new(Broken));
+        b.up.connect(Some(Arc::new(Broken)));
         for _ in 0..3 {
             b.round();
             b.make_due("bad");

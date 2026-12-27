@@ -1,5 +1,5 @@
 //! SQLite 状态库。表结构与 Python 版的 `app/store.py` 完全相同（parity.py 会比对），
-//! 同一个 state.db 可以在两版之间来回换。面板要用的查询还没移植。
+//! 同一个 state.db 可以在两版之间来回换。面板用的查询在 `queries.rs`。
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -161,7 +161,7 @@ impl Store {
         Ok(Self { db: Mutex::new(db) })
     }
 
-    fn db(&self) -> MutexGuard<'_, Connection> {
+    pub(crate) fn db(&self) -> MutexGuard<'_, Connection> {
         self.db.lock().unwrap()
     }
 

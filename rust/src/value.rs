@@ -99,6 +99,35 @@ impl Value {
         }
     }
 
+    /// Python 的 `==`：`5`、`5.0` 算相等，`True` 和 `1` 也是。
+    pub fn py_eq(&self, other: &Value) -> bool {
+        use Value::{Bool, Float, Int, List, Map};
+        match (self, other) {
+            (Bool(_) | Int(_) | Float(_), Bool(_) | Int(_) | Float(_)) => {
+                self.to_f64() == other.to_f64()
+            }
+            (List(a), List(b)) => a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.py_eq(b)),
+            (Map(a), Map(b)) => {
+                let same = |(k, v): &(String, Value)| b.get(k).is_some_and(|o| v.py_eq(o));
+                a.0.len() == b.0.len() && a.0.iter().all(same)
+            }
+            _ => self == other,
+        }
+    }
+
+    pub fn to_json(&self) -> serde_json::Value {
+        use serde_json::Value as Json;
+        match self {
+            Value::Null => Json::Null,
+            Value::Bool(b) => (*b).into(),
+            Value::Int(i) => (*i).into(),
+            Value::Float(f) => (*f).into(),
+            Value::Str(s) => s.as_str().into(),
+            Value::List(l) => l.iter().map(Value::to_json).collect(),
+            Value::Map(m) => m.0.iter().map(|(k, v)| (k.clone(), v.to_json())).collect(),
+        }
+    }
+
     pub fn type_name(&self) -> &'static str {
         match self {
             Value::Null => "NoneType",

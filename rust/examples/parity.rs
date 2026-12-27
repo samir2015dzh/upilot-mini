@@ -181,9 +181,10 @@ fn run_service(gateway: &str) {
     let stop = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGTERM, stop.clone()).unwrap();
     let store = Arc::new(Store::open(&cfg.text("state.db")).unwrap());
-    service::run(&cfg, store, false, &stop, |cookie| {
+    service::run(cfg, store, false, &stop, |cookie| {
         Client::new(cookie).with_gateway(gateway)
-    });
+    })
+    .unwrap();
 }
 
 fn main() {
@@ -210,6 +211,18 @@ fn main() {
         for doc in input.split('\0') {
             let r = yaml::parse(doc).map_or_else(|_| "ERROR".into(), |v| v.py_repr());
             writeln!(out, "{r}").unwrap();
+        }
+        return;
+    }
+    if cmd == "dump" {
+        // 一行一份 JSON；写出来的 YAML 之间用 NUL 隔开
+        for line in input.lines() {
+            let Value::Map(m) =
+                Value::from(serde_json::from_str::<serde_json::Value>(line).unwrap())
+            else {
+                panic!("顶层应当是键值表：{line}")
+            };
+            write!(out, "{}\0", yaml::dump(&m)).unwrap();
         }
         return;
     }

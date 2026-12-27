@@ -335,7 +335,8 @@ impl Uploader {
         file_id: &str,
         cloud: &dyn Cloud,
     ) -> Result<()> {
-        if !self.cfg.cleanup {
+        let cfg = self.cfg();
+        if !cfg.cleanup {
             return Ok(());
         }
         let name = base_name(path);
@@ -350,7 +351,7 @@ impl Uploader {
                 }
             };
             let files: Vec<_> = entries.into_iter().filter(|e| e.fid.is_some()).collect();
-            let (max, mode) = (self.cfg.cleanup_max, self.cfg.title_match);
+            let (max, mode) = (cfg.cleanup_max, cfg.title_match);
             after_upload(&files, name, file_id, max, mode, || {
                 local_times(&self.store)
             })
@@ -379,21 +380,23 @@ impl Uploader {
             .add_replacement(dir, &plan.kept, &plan.removed, plan.basis, true)?)
     }
 
-    /// 在后台核对云端有没有同集多份。上一次还没跑完就跳过。
-    pub fn spawn_sweep(self: &Arc<Self>) {
-        if !self.cfg.cleanup {
-            return;
+    /// 在后台核对云端有没有同集多份。上一次还没跑完就跳过，返回 false。
+    pub fn spawn_sweep(self: &Arc<Self>, full: bool) -> bool {
+        if !self.cfg().cleanup {
+            return false;
         }
         let started = now();
         let (cloud, since) = {
             let mut s = self.shared();
-            let Some(cloud) = s.cloud.clone() else { return };
+            let Some(cloud) = s.cloud.clone() else {
+                return false;
+            };
             let s = &mut s.sweep;
             if s.running {
-                return;
+                return false;
             }
             s.running = true;
-            let full = s.last_full.is_none_or(|t| started - t >= FULL_EVERY);
+            let full = full || s.last_full.is_none_or(|t| started - t >= FULL_EVERY);
             (cloud, s.since.filter(|_| !full).map(|t| t - SINCE_SLACK))
         };
         let up = self.clone();
@@ -413,6 +416,7 @@ impl Uploader {
                 Err(e) => warn!(target: LOG, "同集巡检中断（不影响上传）：{e}"),
             }
         });
+        true
     }
 
     /// `since` 是 None 时全量：所有用过的云端目录加目标根目录，各往下 3 层；
@@ -420,7 +424,8 @@ impl Uploader {
     pub fn sweep(&self, cloud: &dyn Cloud, since: Option<f64>) -> Result<usize> {
         let mut roots = self.store.target_dirs(since)?;
         let depth = if since.is_none() { DEPTH } else { 0 };
-        let base = self.cfg.target_root.trim();
+        let cfg = self.cfg();
+        let base = cfg.target_root.trim();
         if since.is_none() && !base.is_empty() && !roots.iter().any(|r| r == base) {
             roots.push(base.into());
         }
@@ -467,7 +472,8 @@ impl Uploader {
     }
 
     fn sweep_dir(&self, root: &str, entries: &[Entry]) -> Result<()> {
-        let (max, mode) = (self.cfg.cleanup_max, self.cfg.title_match);
+        let cfg = self.cfg();
+        let (max, mode) = (cfg.cleanup_max, cfg.title_match);
         for (key, n, outcome) in duplicates(entries, max, mode, || local_times(&self.store)) {
             match outcome {
                 Ok(plan) => self.record(root, &plan)?,
@@ -628,8 +634,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let up = uploader(&dir);
         let run = |cloud: Arc<Fake>| {
-            up.connect(cloud.clone());
-            up.spawn_sweep();
+            up.connect(Some(cloud.clone()));
+            assert!(up.spawn_sweep(false));
             while up.shared().sweep.running {
                 thread::yield_now();
             }

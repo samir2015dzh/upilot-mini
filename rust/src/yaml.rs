@@ -1,4 +1,4 @@
-//! 按 PyYAML（YAML 1.1）的规则读配置。
+//! 按 PyYAML（YAML 1.1）的规则读写配置。
 //!
 //! 现成的 Rust YAML 库都按 1.2 解析：`enabled: yes` 会变成文字 "yes"、`010` 会变成 10。
 //! 老用户的 config.yaml 是给 PyYAML 写的，换版后同一份文件必须读出同样的值，
@@ -174,6 +174,98 @@ fn resolve_plain(s: &str) -> Value {
         return parse_int(s);
     }
     Value::Str(s.into())
+}
+
+/// 写成 PyYAML 能原样读回来的 YAML，排版也与它的默认样式相同。
+pub fn dump(m: &Map) -> String {
+    let mut out = String::new();
+    dump_map(&mut out, m, 0);
+    out
+}
+
+fn dump_map(out: &mut String, m: &Map, indent: usize) {
+    for (k, v) in &m.0 {
+        *out += &format!("{:indent$}{}:", "", quoted(k));
+        match v {
+            Value::Map(m) if !m.0.is_empty() => {
+                out.push('\n');
+                dump_map(out, m, indent + 2);
+            }
+            Value::List(l) if !l.is_empty() => {
+                out.push('\n');
+                dump_list(out, l, indent);
+            }
+            v => *out += &format!(" {}\n", flat(v)),
+        }
+    }
+}
+
+fn dump_list(out: &mut String, items: &[Value], indent: usize) {
+    for v in items {
+        // 第一行接在「- 」后面，其余各行缩进两格
+        let mut inner = String::new();
+        match v {
+            Value::Map(m) if !m.0.is_empty() => dump_map(&mut inner, m, indent + 2),
+            Value::List(l) if !l.is_empty() => dump_list(&mut inner, l, indent + 2),
+            v => inner = format!("{}\n", flat(v)),
+        }
+        *out += &format!("{:indent$}- {}", "", inner.trim_start_matches(' '));
+    }
+}
+
+/// 一行写得下的值。
+fn flat(v: &Value) -> String {
+    match v {
+        Value::Null => "null".into(),
+        Value::Bool(b) => b.to_string(),
+        Value::Int(i) => i.to_string(),
+        Value::Float(f) if f.is_nan() => ".nan".into(),
+        Value::Float(f) if f.is_infinite() => if *f > 0.0 { ".inf" } else { "-.inf" }.into(),
+        Value::Float(_) => {
+            let s = v.py_repr();
+            // YAML 1.1 的浮点数必须带小数点，1e+16 会被当成文字
+            if s.contains('.') {
+                s
+            } else {
+                s.replacen('e', ".0e", 1)
+            }
+        }
+        Value::Str(s) => quoted(s),
+        Value::List(_) => "[]".into(),
+        Value::Map(_) => "{}".into(),
+    }
+}
+
+/// 只有确定不会被认成别的东西时才不加引号。
+fn quoted(s: &str) -> String {
+    static DATE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{4}-\d").unwrap());
+    let safe = |c: char| c.is_alphanumeric() || " /._-+".contains(c);
+    let plain = s.starts_with(|c: char| c.is_alphanumeric() || "/._".contains(c))
+        && s.chars().all(safe)
+        && s.contains(char::is_alphanumeric)
+        && !s.starts_with("...")
+        && !s.ends_with(' ')
+        && !DATE.is_match(s).unwrap_or(true)
+        && matches!(resolve_plain(s), Value::Str(_));
+    if plain {
+        return s.into();
+    }
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out += "\\\"",
+            '\\' => out += "\\\\",
+            '\n' => out += "\\n",
+            '\t' => out += "\\t",
+            '\0'..=' ' | '\u{7f}'..='\u{a0}' if c != ' ' => out += &format!("\\x{:02x}", c as u32),
+            '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}' => {
+                out += &format!("\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn split_sign(s: &str) -> (f64, &str) {

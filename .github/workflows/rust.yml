@@ -45,3 +45,4 @@ jobs:
           python tests/parity.py
           python tests/parity_cleanup.py
           python tests/parity_upload.py
+          python tests/parity_panel.py

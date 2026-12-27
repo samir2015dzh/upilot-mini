@@ -1,6 +1,6 @@
 [package]
 name = "upilot-mini"
-version = "0.3.0-alpha.3"
+version = "0.3.0-alpha.4"
 edition = "2024"
 rust-version = "1.89"
 publish = false
@@ -14,6 +14,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 crc32fast = "1.5.6"
 fancy-regex = "0.22"
 fastrand = "2.5.0"
+flate2 = "1.1.11"
+hmac = "0.13.0"
+httparse = "1.10.1"
 log = { version = "0.4", features = ["std"] }
 lz4_flex = "1.0.0"
 md-5 = "0.11.0"
@@ -21,6 +24,7 @@ rusqlite = { version = "0.44", features = ["backup", "bundled"] }
 saphyr-parser = "0.5"
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 sha1 = "0.11.0"
+sha2 = "0.11.0"
 signal-hook = "0.4.6"
 ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
 

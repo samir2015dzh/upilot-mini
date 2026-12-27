@@ -478,8 +478,6 @@ http: {{enabled: false}}
 
 # 这两个场景 Rust 版故意不同，见 KNOWN_DIFFERENCES：不计数、不标「错误」，只推迟
 UNREACHABLE = ("断网", "服务器 502")
-# 登录失效的提示语里，Python 版让人去面板改 cookie，Rust 版还没有面板
-WORDING = [("请在面板「115 账号」更新 cookie；", "请更新 cookie；")]
 
 
 def check_flow(run: Run, tmp: Path) -> None:
@@ -496,9 +494,6 @@ def check_flow(run: Run, tmp: Path) -> None:
             run.check(f"{name}：只推迟，不计数", list(rs["rows"]), [("待重试", 0, True)] * len(rows),
                       [(r["status"], r["retry_count"], r["wait"]) for r in rows])
             continue
-        for r in py["rows"].values():
-            for a, b in WORDING:
-                r["message"] = (r["message"] or "").replace(a, b) or None
         for part, title in (("rows", "库里的记录"), ("files", "秒传请求")):
             keys = sorted(py[part].keys() | rs[part].keys())
             run.check(f"{name}：{title}", keys, [py[part].get(k) for k in keys], [rs[part].get(k) for k in keys])
