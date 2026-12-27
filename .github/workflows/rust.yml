@@ -2,6 +2,11 @@ name: Rust 版测试
 
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: 测试通过后发布试跑镜像 :rust（只能从 main 发布）
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths: &paths
@@ -9,6 +14,7 @@ on:
       - "app/**"                      # Python 版是标准答案，改了也要重新比对
       - "config/config.example.yaml"
       - "constraints.txt"
+      - "LICENSE"
       - ".github/workflows/rust.yml"
   pull_request:
     branches: [main]
@@ -47,3 +53,87 @@ jobs:
           python tests/parity_upload.py
           python tests/parity_transfer.py
           python tests/parity_panel.py
+
+  # 每次都构建并试跑镜像；只有人手动触发并勾选 publish 才会发布，合并代码不会自动发布。
+  # 标签都带 rust 前缀，不碰 Python 版的 :latest。
+  image:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      PUBLISH: ${{ github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main' }}
+      DH_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+    steps:
+      - name: 只能从 main 发布
+        if: inputs.publish && github.ref != 'refs/heads/main'
+        run: echo "请在 main 分支上触发" && exit 1
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+      - name: 构建 amd64
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: rust/Dockerfile
+          platforms: linux/amd64
+          load: true
+          tags: upilot-mini:amd64
+          cache-from: type=gha,scope=rust-amd64
+          cache-to: type=gha,scope=rust-amd64,mode=max
+      - name: 构建 arm64
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: rust/Dockerfile
+          platforms: linux/arm64
+          load: true
+          tags: upilot-mini:arm64
+          cache-from: type=gha,scope=rust-arm64
+          cache-to: type=gha,scope=rust-arm64,mode=max
+      - name: 试跑两种架构
+        run: |
+          rust/tests/image.sh upilot-mini:amd64 linux/amd64
+          rust/tests/image.sh upilot-mini:arm64 linux/arm64
+
+      - name: 标签
+        id: tags
+        if: env.PUBLISH == 'true'
+        run: |
+          {
+            echo "list<<END"
+            for repo in "ghcr.io/$GITHUB_REPOSITORY" ${DH_USER:+"docker.io/$DH_USER/upilot-mini"}; do
+              echo "$repo:rust"
+              echo "$repo:rust-sha-${GITHUB_SHA::7}"
+            done
+            echo END
+          } | tee "$GITHUB_STEP_SUMMARY" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        if: env.PUBLISH == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/login-action@v3
+        if: env.PUBLISH == 'true' && env.DH_USER != ''
+        with:
+          username: ${{ env.DH_USER }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      # 前面刚构建过，这里全部命中缓存
+      - name: 发布
+        if: env.PUBLISH == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: rust/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.tags.outputs.list }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=GPL-3.0-only
+          cache-from: |
+            type=gha,scope=rust-amd64
+            type=gha,scope=rust-arm64

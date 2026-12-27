@@ -9,6 +9,8 @@
 
 当前版本 **v0.2.0**（2026-11-10）。推荐镜像：`samir2013dzh/upilot-mini:sha-b5e5622`。这一版的变化（只秒传加固、洗版、限流冷却、特别篇/多集/`PROPER`、跳过未下完文件、启动配置校验、等秒传文案等）见 [CHANGELOG.md](CHANGELOG.md)。
 
+> Rust 版正在试跑（镜像标签 `:rust`），配置和面板与这一版相同，用法见 [rust/README.md](rust/README.md)。
+
 ## 0. 直接拉镜像（不用自己构建）
 
 ```bash
@@ -435,3 +437,7 @@ python tests/test_flow.py              # 80 个离线用例，约 50 秒；CI �
 ```bash
 pip install -r requirements.txt -c constraints.txt   # constraints.txt 锁死全部子依赖
 ```
+
+## 许可证
+
+[GPLv3](LICENSE)。可以自由使用、修改和分发；分发修改后的版本时，也要按 GPLv3 公开源码。
