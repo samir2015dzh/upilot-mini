@@ -1170,6 +1170,11 @@ class P115:
         # 数据到了阿里云不等于进了网盘：要等 OSS 回调 115、115 应答成功才算。回调失败时
         # OSS 返回的是 XML（203 CallbackFailed）或 state:false。当成功处理的话，
         # 开了「传完删本地」就会把网盘里并不存在的文件从本地删掉。
+        if isinstance(result, (str, bytes)):     # 应答没标 application/json 时，库会原样给文本
+            try:
+                result = json.loads(result)
+            except ValueError:
+                pass
         if not isinstance(result, dict):
             raise RuntimeError(f"分块已传完，但 115 没有确认入库：{str(result)[:200]}")
         _check_business(result)

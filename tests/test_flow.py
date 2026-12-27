@@ -6615,6 +6615,14 @@ async def case_multipart_real_library():
             assert res.get("file_id") == "b1demo8abc", res
             assert not [x for x in net.seen if x["host"].endswith("aliyuncs.com")], "已命中还在上传"
 
+        # 115 的应答没标成 application/json，正文仍是成功的 JSON：不能误判成失败
+        for ctype in ("text/html; charset=utf-8", "application/octet-stream"):
+            store.set(path, upload_id=None, upload_oss_url=None, upload_callback=None)
+            with _Loopback115() as net:
+                net.complete_reply = (net.complete_reply[0], ctype)
+                res = await P115(cfg, store).multipart(path, 5, "A" * 40, store.get(path))
+                assert res.get("file_id") == "b1demo8abc", (ctype, res)
+
         # 数据传完了但 115 没确认入库：必须报错，不能当成功（否则「传完删本地」会丢文件）
         for reply in ((b"<Error><Code>CallbackFailed</Code></Error>", "application/xml"),
                       (b'{"state":false,"message":"x","code":10002}', "application/json")):
