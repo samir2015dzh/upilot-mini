@@ -6,3 +6,4 @@ config/state.db*
 config/config.yaml
 .git/
 *.md
+rust/

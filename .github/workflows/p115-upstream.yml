@@ -1,0 +1,39 @@
+name: 检查 p115 上游变化
+
+# 每周对比一次锁定版和 PyPI 最新版，只看我们用到的函数（名单在 tools/p115_upstream.py）。
+# 有变化就开一个 issue 附上差异，由人决定要不要跟进；不会自动改代码，也不会自动发布。
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 2 * * 1"      # 每周一北京时间 10:23
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency: p115-upstream
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: 对比
+        run: python tools/p115_upstream.py --report report.md
+      - name: 有新变化就开 issue
+        if: hashFiles('report.md') != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          mark=$(grep -o 'p115-fingerprint: [0-9a-f]*' report.md | tail -1)
+          # 同一份改动只提醒一次：开着的、已关掉的 issue 都算提醒过
+          gh issue list --state all --limit 500 --json body --jq '.[].body' > seen.txt
+          if grep -qF "$mark" seen.txt; then
+            echo "这份改动已经提醒过了"
+          else
+            gh issue create --title "p115 上游有变化，需要人工确认" --body-file report.md
+          fi
