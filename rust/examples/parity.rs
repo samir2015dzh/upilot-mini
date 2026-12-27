@@ -5,14 +5,15 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use upilot_mini::cipher::{UploadInit, decrypt, hex};
+use upilot_mini::cleanup::{Entry, LocalTimes, Plan, after_upload, duplicates};
 use upilot_mini::client::Client;
-use upilot_mini::cloud::upload_target;
+use upilot_mini::cloud::{Cloud, Rapid, upload_target};
 use upilot_mini::config::{Config, UploadSettings, find_cookie};
 use upilot_mini::episode::{
     TitleMatch, group_same_episode, parse_episode, titles_compatible, version_score,
 };
-use upilot_mini::store::Store;
-use upilot_mini::uploader::wait_text;
+use upilot_mini::store::{Store, Uploaded};
+use upilot_mini::uploader::{Uploader, wait_text};
 use upilot_mini::value::Value;
 use upilot_mini::{error, logging, service, yaml};
 
@@ -20,6 +21,96 @@ fn json(line: &str) -> Value {
     serde_json::from_str::<serde_json::Value>(line)
         .unwrap()
         .into()
+}
+
+fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+    match v.dig(key) {
+        Some(Value::List(l)) => l,
+        _ => &[],
+    }
+}
+
+fn show(r: Result<Plan, String>) -> String {
+    match r {
+        Ok(p) => format!("{} ← {} | {}", p.kept, p.removed.join(" + "), p.basis),
+        Err(note) => note,
+    }
+}
+
+/// 洗版的判断：`after` 是传完一个文件之后，`dups` 是巡检一个目录。
+fn cleanup_case(cmd: &str, v: &Value) -> String {
+    let text = |v: &Value, k: &str| v.dig(k).map(Value::to_string).unwrap_or_default();
+    let num = |v: &Value, k: &str| v.dig(k).and_then(Value::to_f64).unwrap_or(0.0);
+    let records: Vec<_> = list(v, "records")
+        .iter()
+        .map(|r| Uploaded {
+            path: text(r, "path"),
+            size: num(r, "size") as i64,
+            mtime: num(r, "mtime"),
+            created_at: num(r, "created_at"),
+            file_id: text(r, "file_id"),
+        })
+        .collect();
+    let entries: Vec<_> = list(v, "rows").iter().map(Entry::new).collect();
+    let (max, mode) = (num(v, "max") as i64, TitleMatch::parse(&text(v, "mode")));
+    let local = || LocalTimes::new(&records);
+    if cmd == "dups" {
+        let all = duplicates(&entries, max, mode, local);
+        let all = all
+            .into_iter()
+            .map(|(key, n, r)| format!("{key} {n} {}", show(r)));
+        return all.collect::<Vec<_>>().join(" ; ");
+    }
+    let files: Vec<_> = entries.into_iter().filter(|e| e.fid.is_some()).collect();
+    after_upload(
+        &files,
+        &text(v, "name"),
+        &text(v, "uploaded"),
+        max,
+        mode,
+        local,
+    )
+    .transpose()
+    .map_or("没有旧版本".into(), show)
+}
+
+/// 用 JSON 描述的云端目录树，列不出来的目录是 null。
+struct Tree(Value, Arc<Store>);
+
+impl Cloud for Tree {
+    fn ensure_dir(&self, dir: &str) -> error::Result<i64> {
+        panic!("巡检不能建目录：{dir}")
+    }
+    fn forget_dir(&self, _: &str) {}
+    fn cached_dir(&self, dir: &str) -> error::Result<Option<i64>> {
+        Ok(self.1.dir_id(dir)?)
+    }
+    fn list(&self, id: i64) -> error::Result<Vec<Entry>> {
+        match self.0.dig(&id.to_string()) {
+            Some(Value::List(rows)) => Ok(rows.iter().map(Entry::new).collect()),
+            _ => Err(error::Error::Other("列不出来".into())),
+        }
+    }
+    fn rapid(&self, _: &str, _: i64, _: &str, _: i64) -> error::Result<Rapid> {
+        panic!("巡检不能上传")
+    }
+}
+
+/// 在 `db` 上做一次巡检，结果写进 `replacements` 表。返回扫了多少个目录。
+fn sweep_case(v: &Value) -> String {
+    let text = |k: &str| v.dig(k).map(Value::to_string).unwrap_or_default();
+    let store = Arc::new(Store::open(&text("db")).unwrap());
+    let cfg = UploadSettings {
+        target_root: text("root"),
+        cleanup: true,
+        cleanup_max: v.dig("max").and_then(error::to_int).unwrap(),
+        title_match: TitleMatch::parse(&text("mode")),
+        ..Default::default()
+    };
+    let cloud = Tree(v.dig("tree").unwrap().clone(), store.clone());
+    let since = v.dig("since").and_then(Value::to_f64);
+    let up = Uploader::start(cfg, store);
+    up.sweep(&cloud, since).unwrap().to_string()
 }
 
 /// 上传流程用到的几个纯函数，一行一个 JSON 样本。
@@ -62,10 +153,7 @@ fn upload_case(cmd: &str, line: &str) -> Option<String> {
             ),
         },
         "target" => {
-            let map = match v.dig("map") {
-                Some(Value::List(l)) => l.as_slice(),
-                _ => &[],
-            };
+            let map = list(&v, "map");
             let field = |m: &Value, k| m.dig(k).map(Value::to_string).unwrap_or_default();
             let cfg = UploadSettings {
                 source: text("source"),
@@ -78,6 +166,8 @@ fn upload_case(cmd: &str, line: &str) -> Option<String> {
             };
             upload_target(&text("file"), &cfg)
         }
+        "after" | "dups" => cleanup_case(cmd, &v),
+        "sweep" => sweep_case(&v),
         "wait" => wait_text(v.dig("s")?.to_f64()?),
         "cookie" => find_cookie(&text("text")).unwrap_or_default(),
         _ => return None,

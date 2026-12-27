@@ -1,6 +1,6 @@
 //! 云端操作：建目录、秒传。`P115` 是真实账号，`Simulated` 给 `--dry-run` 用。对应 `app/p115.py`。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::{Arc, Mutex};
@@ -9,13 +9,16 @@ use std::time::{Duration, Instant};
 
 use log::{debug, info, warn};
 
-use crate::client::Client;
+use crate::cleanup::{Entry, collect_page, page_of};
+use crate::client::{Client, PAGE};
 use crate::config::UploadSettings;
 use crate::error::{Error, Result, check, rate_limited, to_int};
-use crate::store::Store;
+use crate::store::{Store, now};
 use crate::value::Value;
 
 const LOG: &str = "upilot.p115";
+/// 一个目录最多读这么多个文件
+const MAX_ENTRIES: usize = 50_000;
 
 pub struct Rapid {
     pub hit: bool,
@@ -29,6 +32,10 @@ pub trait Cloud: Send + Sync {
     fn ensure_dir(&self, dir: &str) -> Result<i64>;
     /// 云端说目录不存在时清掉缓存，下次重新建。
     fn forget_dir(&self, dir: &str);
+    /// 只查缓存，不建目录。没传过东西的目录返回 None。
+    fn cached_dir(&self, dir: &str) -> Result<Option<i64>>;
+    /// 目录里的全部文件和子目录。
+    fn list(&self, dir_id: i64) -> Result<Vec<Entry>>;
     fn rapid(&self, path: &str, size: i64, sha1: &str, dir_id: i64) -> Result<Rapid>;
 }
 
@@ -202,6 +209,42 @@ impl Cloud for P115 {
         }
     }
 
+    fn cached_dir(&self, dir: &str) -> Result<Option<i64>> {
+        let path = normalize_cloud_path(dir);
+        if path == "/" {
+            return Ok(Some(0));
+        }
+        Ok(self.store.dir_id(&path)?)
+    }
+
+    fn list(&self, dir_id: i64) -> Result<Vec<Entry>> {
+        let (mut out, mut seen, mut offset) = (Vec::new(), HashSet::new(), 0);
+        let mut last = Vec::new();
+        loop {
+            let resp = self.client.list_page(dir_id, offset)?;
+            let (rows, total) = page_of(&resp)?;
+            if rows.is_empty() {
+                break;
+            }
+            if rows == last {
+                warn!(target: LOG, "列目录 {dir_id} 时 115 反复返回同一批（第 {offset} 条起），已停止翻页");
+                break;
+            }
+            collect_page(rows, &mut seen, &mut out);
+            // 按实际收到的条数往后翻：服务器每页给的可能比要的少，按 PAGE 翻会跳过中间一段
+            offset += rows.len();
+            if out.len() >= MAX_ENTRIES {
+                warn!(target: LOG, "目录 {dir_id} 超过 {MAX_ENTRIES} 项，只读了前面这些（可能漏掉旧版本）");
+                break;
+            }
+            if total.map_or(rows.len() < PAGE, |t| offset as i64 >= t) {
+                break;
+            }
+            last = rows.to_vec();
+        }
+        Ok(out)
+    }
+
     fn rapid(&self, path: &str, size: i64, sha1: &str, dir_id: i64) -> Result<Rapid> {
         let name = base_name(path);
         let resp = self.with_retry(&format!("秒传初始化 {name}"), || {
@@ -236,6 +279,8 @@ impl Cloud for P115 {
 pub struct Simulated {
     dirs: Mutex<HashMap<String, i64>>,
     calls: Mutex<HashMap<String, u32>>,
+    /// 「传上去」的文件，(目录, 文件)
+    files: Mutex<Vec<(i64, Entry)>>,
 }
 
 const SIMULATED_MISSES: u32 = 2;
@@ -253,19 +298,43 @@ impl Cloud for Simulated {
 
     fn forget_dir(&self, _: &str) {}
 
-    fn rapid(&self, path: &str, _: i64, _: &str, dir_id: i64) -> Result<Rapid> {
+    fn cached_dir(&self, dir: &str) -> Result<Option<i64>> {
+        let dirs = self.dirs.lock().unwrap();
+        Ok(dirs.get(&normalize_cloud_path(dir)).copied())
+    }
+
+    fn list(&self, dir_id: i64) -> Result<Vec<Entry>> {
+        let files = self.files.lock().unwrap();
+        let here = files.iter().filter(|(d, _)| *d == dir_id);
+        Ok(here.map(|(_, e)| e.clone()).collect())
+    }
+
+    fn rapid(&self, path: &str, size: i64, _: &str, dir_id: i64) -> Result<Rapid> {
         let mut calls = self.calls.lock().unwrap();
         let n = calls.entry(path.into()).or_default();
         *n += 1;
         let (hit, name) = (*n > SIMULATED_MISSES, base_name(path));
+        let mut files = self.files.lock().unwrap();
+        let file_id = format!("stub{}", files.len() + 1);
         if hit {
+            files.push((
+                dir_id,
+                Entry {
+                    name: name.into(),
+                    fid: Some(file_id.clone()),
+                    marks: vec![file_id.clone()],
+                    size: Some(size),
+                    time: now(),
+                    ..Default::default()
+                },
+            ));
             info!(target: LOG, "[dry-run] 秒传命中 {name}（pid={dir_id}，仅发过 {n} 次校验请求）");
         } else {
             debug!(target: LOG, "[dry-run] 秒传未命中 {name}（第 {n} 次，未上传任何数据）");
         }
         Ok(Rapid {
             hit,
-            file_id: format!("stub{n}"),
+            file_id,
             reason: "dry-run 模拟未命中".into(),
         })
     }

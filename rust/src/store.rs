@@ -1,5 +1,5 @@
 //! SQLite 状态库。表结构与 Python 版的 `app/store.py` 完全相同（parity.py 会比对），
-//! 同一个 state.db 可以在两版之间来回换。面板和洗版要用的查询还没移植。
+//! 同一个 state.db 可以在两版之间来回换。面板要用的查询还没移植。
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -91,6 +91,19 @@ impl Record {
             message: r.get(9)?,
         })
     }
+}
+
+/// 已上传的文件，用来判断云端同一集哪份最新。
+pub struct Uploaded {
+    pub path: String,
+    pub size: i64,
+    pub mtime: f64,
+    pub created_at: f64,
+    pub file_id: String,
+}
+
+fn json_string(s: &str) -> String {
+    serde_json::Value::from(s).to_string()
 }
 
 /// 扫描线程和上传线程共用一个连接，每次操作单独加锁。
@@ -257,6 +270,12 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub fn age_for_test(&self, path: &str) {
+        let sql = "UPDATE files SET updated_at=0 WHERE path=?";
+        self.db().execute(sql, [path]).unwrap();
+    }
+
     /// 某个状态的文件，先入队的在前。`due` 只要已经到了重试时间的。
     pub fn by_status(&self, status: &str, limit: usize, due: bool) -> Result<Vec<String>> {
         let due_before = if due { now() } else { f64::INFINITY };
@@ -268,6 +287,67 @@ impl Store {
             )?
             .query_map(params![status, due_before, limit as i64], |r| r.get(0))?
             .collect()
+    }
+
+    pub fn uploaded(&self) -> Result<Vec<Uploaded>> {
+        self.db()
+            .prepare_cached(
+                "SELECT path, size, mtime, created_at, COALESCE(file_id, '') \
+                 FROM files WHERE status='已上传'",
+            )?
+            .query_map([], |r| {
+                Ok(Uploaded {
+                    path: r.get(0)?,
+                    size: r.get(1)?,
+                    mtime: r.get(2)?,
+                    created_at: r.get(3)?,
+                    file_id: r.get(4)?,
+                })
+            })?
+            .collect()
+    }
+
+    /// 用过的云端目录。给了 `since` 就只要这之后有文件传上去的。
+    pub fn target_dirs(&self, since: Option<f64>) -> Result<Vec<String>> {
+        // 只认「已上传」：等待重试的文件每问一次都会刷新 updated_at
+        let dirs: Vec<String> = self
+            .db()
+            .prepare_cached(
+                "SELECT DISTINCT target_dir FROM files \
+                 WHERE target_dir IS NOT NULL AND target_dir<>'' \
+                 AND (?1 IS NULL OR (status='已上传' AND updated_at>=?1)) ORDER BY target_dir",
+            )?
+            .query_map([since], |r| r.get(0))?
+            .collect::<Result<_>>()?;
+        Ok(dirs
+            .iter()
+            .map(|d| d.trim().to_string())
+            .filter(|d| !d.is_empty())
+            .collect())
+    }
+
+    /// 记一条洗版，只留最近 200 条。
+    pub fn add_replacement(
+        &self,
+        dir: &str,
+        kept: &str,
+        removed: &[String],
+        basis: &str,
+        dry: bool,
+    ) -> Result<()> {
+        let removed: Vec<_> = removed.iter().map(|n| json_string(n)).collect();
+        let removed = format!("[{}]", removed.join(", "));
+        let db = self.db();
+        db.prepare_cached(
+            "INSERT INTO replacements(at, dir, kept, removed, basis, dry) VALUES(?,?,?,?,?,?)",
+        )?
+        .execute(params![now(), dir, kept, removed, basis, dry])?;
+        db.prepare_cached(
+            "DELETE FROM replacements WHERE id NOT IN \
+             (SELECT id FROM replacements ORDER BY at DESC, id DESC LIMIT 200)",
+        )?
+        .execute([])?;
+        Ok(())
     }
 
     /// 同一份数据（设备:inode、大小、修改时间都相同）在别的路径下算好的 SHA1。

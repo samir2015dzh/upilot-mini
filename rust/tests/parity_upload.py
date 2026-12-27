@@ -24,6 +24,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -31,6 +32,7 @@ from pathlib import Path
 from parity import APP, Run
 
 import config as cfgmod
+import store as storemod
 import p115
 import p115cipher
 import p115client.client as p115api
@@ -42,6 +44,8 @@ KNOWN_DIFFERENCES = """
   Rust 只推迟这个文件，不计数，网络恢复后自动继续。
 - 请求有超时（连接 15 秒，整个请求 60 秒）；Python 没有设。
 - 带引号写的 delete_after_upload: "false"：Python 当成开，Rust 当成关。
+- 洗版：Rust 目前只演练，没有删除云端文件的代码。列目录被拒绝时 Rust 会记警告，Python 上传后的清理会当成空目录；
+  巡检时登录失效或断网，Rust 立刻停下、下次重来，Python 会把剩下的目录逐个试完并当成已查过。
 - userkey：Python 存在主目录的缓存文件里，Rust 每次启动向 115 取一次。
 - 服务器用 Set-Cookie 发来的 cookie：Python 会带上，Rust 不带。
 - cookie_from 同步来的 cookie：Python 写进 config.yaml，Rust 只在内存里用。
@@ -195,6 +199,7 @@ class Fake115:
         self.others: list = []                  # 其余请求
         self.problems: list[str] = []
         self.dirs: dict[str, int] = {}
+        self.cloud: dict[str, list[dict]] = {}  # 目录 id → 里面已有的东西
         outer = self
 
         class H(BaseHTTPRequestHandler):
@@ -240,6 +245,13 @@ class Fake115:
                 if len(self.dirs) % 2:          # 115 的两种应答形态
                     return 200, json.dumps({"state": True, "data": {"file_id": str(self.dirs[name])}}).encode()
                 return 200, json.dumps({"state": True, "data": [{"id": 1}, {"id": self.dirs[name]}]}).encode()
+            if path == "/files" and self.cloud:
+                q = dict(urllib.parse.parse_qsl(query))
+                rows, at = self.cloud.get(q["cid"]), int(q["offset"])
+                if rows is None:
+                    return fail(20001, "参数错误")
+                page = rows[at:at + int(q["limit"])]
+                return 200, json.dumps({"state": True, "count": len(rows), "data": page}).encode()
             return 404, b""
 
         form = dict(urllib.parse.parse_qsl(self.open_request(body).decode()))
@@ -255,7 +267,11 @@ class Fake115:
             self.problems.append(f"{name}：时间戳不对")
         calls = self.files.setdefault(name, [])
         calls.append((h.command, host, path, tuple(seen.items()), tuple(sorted(fields.items()))))
-        return self.reply(name, len(calls), form)
+        out = self.reply(name, len(calls), form)
+        if self.cloud:                          # 洗版场景里全部命中：传上去的马上就能列出来
+            self.cloud.get(form["target"].removeprefix("U_1_"), []).append(
+                cloud_file(name, 900, pc=f"pc{len(name)}", s=int(form["filesize"])))
+        return out
 
     @staticmethod
     def open_request(body: bytes) -> bytes:
@@ -299,12 +315,51 @@ def normal(name: str, n: int, form: dict):
     return hit
 
 
+# ---- 洗版场景：云端已有的旧版本，本地新下载的，以及库里以前传过的 ----
+
+def cloud_file(name: str, minute: int, **kv) -> dict:
+    return {"n": name, "fid": str(zlib.crc32(f"{name}{minute}".encode())), "te": 1_700_000_000 + 60 * minute,
+            "pc": f"old{minute}", "s": 5, **kv}
+
+
+REPLACE = {"剧/甲剧 S01E01.2160p.mkv": 1, "剧/甲剧 第2集.mkv": 2, "剧/花絮.mkv": 3, "剧/甲剧 S01E04.v2.mkv": 4,
+           "剧/乙剧 S01E05.mkv": 5, "动画 A+B/S01/丙剧 S01E01.mkv": 6, "坏/甲剧 S01E01.mkv": 7}
+
+
+def cloud_before() -> dict[str, list[dict]]:
+    """目录 id 由假服务器按路径长度定：/T/剧 是 1006，/动画 & 更多/S01 是 1020。"""
+    filler = [cloud_file(f"说明{i}.txt", i) for i in range(1300)]         # 超过一页，旧版本在第二页
+    return {
+        "1006": [cloud_file("甲剧 S01E01.1080p.mkv", 1), cloud_file("甲剧 S01E01.720p.mp4", 2),
+                 cloud_file("甲剧 第2集 1080p.mkv", 950),                 # 云端这份反而更新：让位
+                 *[cloud_file(f"甲剧 S01E04.{i}.mkv", i) for i in range(4)],   # 超过上限 3 个
+                 cloud_file("甲剧 S01E05.mkv", 1)],                       # 不同的剧
+        "1020": [*filler, cloud_file("丙剧 S01E01.720p.mkv", 3)],
+        # 巡检的目录：2000 往下有 2001，2001 往下有 2002，2002 列不出来
+        "2000": [cloud_file("丁剧 S01E01.mkv", 1), cloud_file("丁剧 S01E01.REPACK.mkv", 1), {"cid": "2001", "n": "S01"}],
+        "2001": [cloud_file("丁剧 S01E02.mkv", 8, pc="seed1"), cloud_file("丁剧 S01E02.HDR.mkv", 7, pc="seed2"),
+                 {"cid": "2002", "n": "坏目录"}],
+    }
+
+
+def seed_replace(db: Path) -> int:
+    """以前传过的记录，返回条数。丁剧 S01E02 云端时间和本地下载时间的先后相反。"""
+    st = storemod.Store(str(db))
+    for i, name in enumerate(("丁剧 S01E02.mkv", "丁剧 S01E02.HDR.mkv"), 1):
+        st.add(f"/gone/{name}", 5, 1000.0 + i)
+        st.set(f"/gone/{name}", status="已上传", file_id=f"seed{i}", target_dir="/老剧")
+    st.cid_set("/老剧", 2000)
+    st.db.close()
+    return 2
+
+
 def always(reply):
     return lambda name, n, form: reply
 
 
 SCENARIOS = {
     "各种应答": (normal, {}, "upload.delete_after_upload"),
+    "洗版": (lambda name, n, form: ok(status=2, pickcode=f"pc{len(name)}"), {}, "upload.delete_after_upload"),
     "登录失效": (always(fail(99, "请重新登录")), {}, ""),
     "登录失效（建目录时）": (normal, {"/files/get_path_id": fail(990001, "登录超时")}, ""),
     "登录失效（取 userkey 时）": (normal, {"/files/uploadinfo": fail(99, "请重新登录")}, ""),
@@ -343,7 +398,8 @@ def request(url="", *a, headers=None, **kw):
     return real(gateway + u._replace(scheme="", netloc="").geturl(), *a,
                 headers={**dict(headers or {}), "x-orig-host": u.netloc}, **kw)
 u3.request = request
-import main
+import main, time
+main.SWEEP_INTERVAL = min(300, time.monotonic() / 2)    # 刚开机的机器上，第一次巡检也要马上跑
 sys.argv = ["main.py", "run"]
 raise SystemExit(main.main())
 """
@@ -355,21 +411,26 @@ def play(run: Run, lang: str, name: str, tmp: Path) -> dict:
     net = Fake115(reply, overrides)
     home = tmp / f"{lang}-{list(SCENARIOS).index(name)}"
     src = home / "src"
-    files = CONTENT if reply is normal and not overrides else dict(list(CONTENT.items())[:4])
+    replace = name == "洗版"
+    files = {f"{'动画 A+B/S01' if i % 2 else '剧'}/{f}": data for i, (f, data) in enumerate(CONTENT.items())
+             if i < 4 or reply is normal and not overrides}
+    if replace:
+        files = {f: bytes([i]) * 100 for f, i in REPLACE.items()}
+        net.cloud = cloud_before()
     for i, (f, data) in enumerate(files.items()):
-        d = src / ("动画 A+B/S01" if i % 2 else "剧")
-        d.mkdir(parents=True, exist_ok=True)
-        (d / f).write_bytes(data)
-        os.utime(d / f, (1_700_000_000 + i, 1_700_000_000 + i))
-    if len(files) > 4:
+        (src / f).parent.mkdir(parents=True, exist_ok=True)
+        (src / f).write_bytes(data)
+        os.utime(src / f, (1_700_000_000 + i, 1_700_000_000 + i))
+    seeds = seed_replace(home / "state.db") if replace else 0
+    if len(files) > 4 and not replace:
         os.link(src / "剧/没命中.mkv", src / "剧/硬链接.mkv")
     (home / "config.yaml").write_text(f"""
 p115: {{cookie: '{COOKIE}'}}
 paths: {{source: {src}, target_root: /T, map: [{{from: 动画 A+B, to: /动画 & 更多}}]}}
 state: {{db: {home}/state.db}}
 scan: {{interval_seconds: 2, stable_rounds: 1}}
-upload: {{concurrency: 1, init_min_interval: 0, transient_retries: 1, cleanup_previous_versions: false,
-          delete_after_upload: {'true' if delete else 'false'}}}
+upload: {{concurrency: 1, init_min_interval: 0, transient_retries: 1, cleanup_previous_versions: {json.dumps(replace)},
+          cleanup_dry_run: true, delete_after_upload: {'true' if delete else 'false'}}}
 retry: {{interval_seconds: 1, max_count: 2, long_interval_seconds: 1200, long_backoff: [[0, 1800]]}}
 http: {{enabled: false}}
 """, encoding="utf-8")
@@ -379,7 +440,7 @@ http: {{enabled: false}}
         proc = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT,
                                 env={**os.environ, "UPILOT_CONFIG": str(home / "config.yaml"),
                                      "HOME": str(home)})     # p115client 把 userkey 存在主目录里
-        count, deadline = len(list(src.rglob("*.mkv"))), time.time() + RUN_LIMIT
+        count, deadline = seeds + len(list(src.rglob("*.mkv"))), time.time() + RUN_LIMIT
         while proc.poll() is None and not settled(home / "state.db", count):
             if time.time() > deadline:
                 proc.kill()
@@ -408,8 +469,9 @@ http: {{enabled: false}}
             wait = 0 if r["status"] == "已上传" else round(wait)    # 传完后这一列只是上次留下的
         rows[rel] = {**r, "wait": wait}
     cids = con.execute("SELECT k, v FROM meta ORDER BY k").fetchall()
+    replaced = con.execute("SELECT dir, kept, removed, basis, dry FROM replacements ORDER BY dir, kept, id").fetchall()
     con.close()
-    return {"code": code, "rows": rows, "cids": [tuple(c) for c in cids],
+    return {"code": code, "replaced": [tuple(r) for r in replaced], "rows": rows, "cids": [tuple(c) for c in cids],
             "left": sorted(p.name for p in src.rglob("*.mkv")), "files": net.files, "problems": net.problems,
             "others": sorted(net.others), "log": (home / "log.txt").read_text(encoding="utf-8")}
 
@@ -440,8 +502,11 @@ def check_flow(run: Run, tmp: Path) -> None:
         for part, title in (("rows", "库里的记录"), ("files", "秒传请求")):
             keys = sorted(py[part].keys() | rs[part].keys())
             run.check(f"{name}：{title}", keys, [py[part].get(k) for k in keys], [rs[part].get(k) for k in keys])
-        run.check(f"{name}：其他请求、目录缓存、留在本地的文件", ["请求", "缓存", "文件"],
-                  [py[k] for k in ("others", "cids", "left")], [rs[k] for k in ("others", "cids", "left")])
+        parts = ("others", "cids", "left", "replaced")
+        run.check(f"{name}：其他请求、目录缓存、留在本地的文件、洗版记录", ["请求", "缓存", "文件", "洗版"],
+                  [py[k] for k in parts], [rs[k] for k in parts])
+    replaced = out["rs", "洗版"]["replaced"]
+    assert len(replaced) == 4 and not any("delete" in r[2] for r in out["rs", "洗版"]["others"]), replaced
     first = out["rs", "各种应答"]
     status = {k.rsplit("/", 1)[-1]: r["status"] for k, r in first["rows"].items()}
     assert status["要校验.mkv"] == status["第二次命中.mkv"] == "已上传" and status["忙.mkv"] == "待重试", status

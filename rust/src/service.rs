@@ -19,6 +19,8 @@ const LOG: &str = "upilot";
 const BACKUP_EVERY: Duration = Duration::from_secs(86400);
 /// 备份失败（磁盘满、没权限）后多久再试
 const BACKUP_RETRY: Duration = Duration::from_secs(3600);
+/// 隔多久核对一次云端有没有同集多份
+const SWEEP_EVERY: Duration = Duration::from_secs(300);
 const COOKIE_SYNC_EVERY: Duration = Duration::from_secs(60);
 /// 退出时最多等在途任务多久。docker stop 默认 10 秒后强杀，留 2 秒收尾
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(8);
@@ -77,13 +79,16 @@ pub fn run(
         upload.delete_after = false;
     }
     for (on, what) in [
-        (cfg.flag("upload.cleanup_previous_versions"), "洗版清理"),
         (cfg.flag("notify.enabled"), "通知"),
         (cfg.flag("http.enabled"), "网页面板"),
     ] {
         if on && !dry_run {
             warn!(target: LOG, "Rust 版还没有{what}，这项设置暂时不起作用");
         }
+    }
+
+    if upload.cleanup && !cfg.flag("upload.cleanup_dry_run") && !dry_run {
+        warn!(target: LOG, "Rust 版的洗版清理目前只演练：会记下本该清掉哪些旧版，不会真的删除云端文件");
     }
 
     let uploader = Uploader::start(upload.clone(), store.clone());
@@ -108,6 +113,7 @@ pub fn run(
     let backup_path = format!("{}.bak", cfg.text("state.db"));
     let mut backup_tried: Option<Instant> = None;
     let mut told_no_cookie = false;
+    let mut swept: Option<Instant> = None;
 
     while !stop.load(Ordering::Relaxed) {
         let sum = uploader.take_summary();
@@ -129,10 +135,14 @@ pub fn run(
                   或配置 p115.cookie_from 自动同步");
         }
 
-        let round = || -> crate::error::Result<()> {
+        let mut round = || -> crate::error::Result<()> {
             scanner::scan_once(&store, &scan)?;
             if uploader.connected() {
                 uploader.dispatch()?;
+                if swept.is_none_or(|t| t.elapsed() >= SWEEP_EVERY) {
+                    swept = Some(Instant::now());
+                    uploader.spawn_sweep();
+                }
             }
             Ok(())
         };

@@ -2,7 +2,7 @@
 
     cd rust && cargo build --examples --bins && python tests/parity.py
 
-只需要 PyYAML。Python 版是标准答案；故意与它不同的地方集中写在 KNOWN_DIFFERENCES。
+只需要 PyYAML。秒传和洗版在 parity_upload.py、parity_cleanup.py。Python 版是标准答案；故意与它不同的地方集中写在 KNOWN_DIFFERENCES。
 改了 app/ 下的字段表或默认值后，用 --export 重新导出 rust/data/*.json。
 """
 from __future__ import annotations

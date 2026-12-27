@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 fn command(dir: &Path, args: &[&str], extra: &str) -> Command {
     let d = dir.display();
@@ -44,6 +44,13 @@ fn dry_run_touches_neither_files_nor_the_real_database() {
     let dir = tmp.path();
     let mut first = command(dir, &["scan-once"], "");
     fs::write(dir.join("src/a.mkv"), "content").unwrap();
+    fs::write(dir.join("src/剧 S01E01.mkv"), "old").unwrap();
+    let old = SystemTime::now() - Duration::from_secs(3600);
+    let file = fs::File::options()
+        .write(true)
+        .open(dir.join("src/剧 S01E01.mkv"));
+    file.unwrap().set_modified(old).unwrap();
+    fs::write(dir.join("src/剧 S01E01.v2.mkv"), "newer").unwrap();
     assert!(first.output().unwrap().status.success());
     let before = fs::read(dir.join("state.db")).unwrap();
 
@@ -60,6 +67,10 @@ fn dry_run_touches_neither_files_nor_the_real_database() {
         "没跑到命中，这个测试就没意义：{log}"
     );
     assert!(dir.join("src/a.mkv").exists(), "dry-run 删了真文件：{log}");
+    assert!(
+        log.contains("本该移入回收站：剧 S01E01"),
+        "没演练到洗版：{log}"
+    );
     assert_eq!(fs::read(dir.join("state.db")).unwrap(), before);
     assert!(!dir.join("state.db.bak").exists());
     assert_eq!(fs::read_dir(dir.join("tmp")).unwrap().count(), 0);

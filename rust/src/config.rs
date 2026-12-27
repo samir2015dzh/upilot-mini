@@ -10,6 +10,7 @@ use std::sync::LazyLock;
 
 use fancy_regex::Regex;
 
+use crate::episode::TitleMatch;
 use crate::value::{Map, Value};
 use crate::yaml;
 
@@ -422,6 +423,11 @@ pub struct UploadSettings {
     pub min_interval: f64,
     pub transient_retries: u32,
     pub delete_after: bool,
+    /// 洗版：同一集只留最新的（目前只演练）
+    pub cleanup: bool,
+    /// 一次要清的旧版超过这么多就不动手，0 以下是不限
+    pub cleanup_max: i64,
+    pub title_match: TitleMatch,
     pub retry_interval: i64,
     pub retry_max_count: i64,
     pub long_interval: i64,
@@ -465,6 +471,12 @@ impl UploadSettings {
             min_interval: cfg.number("upload.init_min_interval").max(0.0),
             transient_retries: cfg.integer("upload.transient_retries").clamp(0, 10) as u32,
             delete_after: cfg.flag("upload.delete_after_upload"),
+            cleanup: cfg.flag("upload.cleanup_previous_versions"),
+            cleanup_max: match cfg.integer("upload.cleanup_max_delete") {
+                0 => 3,
+                n => n,
+            },
+            title_match: TitleMatch::parse(&cfg.text("upload.cleanup_title_match")),
             retry_interval: cfg.integer("retry.interval_seconds"),
             retry_max_count: cfg.integer("retry.max_count"),
             long_interval: match cfg.integer("retry.long_interval_seconds") {
