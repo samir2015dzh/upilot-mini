@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use log::{Level, error, info, log, warn};
 
+use crate::cleanup::SweepState;
 use crate::cloud::{Cloud, base_name, upload_target};
 use crate::config::UploadSettings;
 use crate::digest::{matches, same_file, sha1_of, stat};
@@ -49,7 +50,7 @@ pub struct Summary {
 }
 
 #[derive(Default)]
-struct Shared {
+pub(crate) struct Shared {
     queue: VecDeque<String>,
     /// 排队中和处理中的文件，同一个文件不会同时处理两次
     active: HashSet<String>,
@@ -57,13 +58,14 @@ struct Shared {
     auth_fail: Option<Gate>,
     rate_limit: Option<Gate>,
     summary: Summary,
-    cloud: Option<Arc<dyn Cloud>>,
-    stopping: bool,
+    pub(crate) cloud: Option<Arc<dyn Cloud>>,
+    pub(crate) stopping: bool,
+    pub(crate) sweep: SweepState,
 }
 
 pub struct Uploader {
-    cfg: UploadSettings,
-    store: Arc<Store>,
+    pub(crate) cfg: UploadSettings,
+    pub(crate) store: Arc<Store>,
     shared: Mutex<Shared>,
     wake: Condvar,
 }
@@ -118,7 +120,7 @@ impl Uploader {
         up
     }
 
-    fn shared(&self) -> MutexGuard<'_, Shared> {
+    pub(crate) fn shared(&self) -> MutexGuard<'_, Shared> {
         self.shared.lock().unwrap()
     }
 
@@ -324,6 +326,12 @@ impl Uploader {
         }
     }
 
+    /// 正在限流冷却，还没到试探时间。
+    pub(crate) fn cooling_down(&self) -> bool {
+        let s = self.shared();
+        s.rate_limit.as_ref().is_some_and(|g| now() < g.next_probe)
+    }
+
     fn on_auth_failure(&self, path: &str, e: &Error) -> Result<()> {
         let at = now() + AUTH_PROBE;
         let gate = Gate {
@@ -342,7 +350,7 @@ impl Uploader {
         )
     }
 
-    fn on_rate_limited(&self, path: &str, e: &Error) -> Result<()> {
+    pub(crate) fn on_rate_limited(&self, path: &str, e: &Error) -> Result<()> {
         let (streak, wait) = {
             let mut s = self.shared();
             let streak = s.rate_limit.as_ref().map_or(0, |g| g.streak + 1);
@@ -525,6 +533,9 @@ impl Uploader {
             ],
         )?;
         info!(target: LOG, "秒传命中：{name} → {dir}（未消耗上行流量）");
+        if let Err(e) = self.clean_after_upload(path, &dir, dir_id, &file_id, cloud) {
+            warn!(target: LOG, "洗版记录没写进库（不影响上传）：{name}：{e}");
+        }
         if self.cfg.delete_after
             && let Err(e) = self.delete_source(rec)
         {
@@ -645,6 +656,7 @@ impl Uploader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cleanup::Entry;
     use crate::cloud::Rapid;
     use crate::store::ScanBatch;
     use crate::value::Value;
@@ -663,6 +675,12 @@ mod tests {
             Ok(7)
         }
         fn forget_dir(&self, _: &str) {}
+        fn cached_dir(&self, _: &str) -> Result<Option<i64>> {
+            Ok(None)
+        }
+        fn list(&self, _: i64) -> Result<Vec<Entry>> {
+            Ok(Vec::new())
+        }
         fn rapid(&self, path: &str, _: i64, _: &str, _: i64) -> Result<Rapid> {
             self.asked.lock().unwrap().push(base_name(path).into());
             (self.reply)(path)
@@ -881,6 +899,12 @@ mod tests {
                 Err(Error::Other("坏了".into()))
             }
             fn forget_dir(&self, _: &str) {}
+            fn cached_dir(&self, _: &str) -> Result<Option<i64>> {
+                Ok(None)
+            }
+            fn list(&self, _: i64) -> Result<Vec<Entry>> {
+                Ok(Vec::new())
+            }
             fn rapid(&self, _: &str, _: i64, _: &str, _: i64) -> Result<Rapid> {
                 unreachable!()
             }

@@ -15,6 +15,8 @@ use crate::value::Value;
 const APP_VERSION: &str = "36.2.28";
 const WEB_API: &str = "https://webapi.115.com";
 const UPLOAD_API: &str = "https://uplb.115.com";
+/// 列目录每页要多少条
+pub const PAGE: usize = 1150;
 /// 应答超过这么大就不正常了
 const MAX_REPLY: u64 = 16 * 1024 * 1024;
 
@@ -101,6 +103,15 @@ impl Client {
         let url =
             format!("/files/get_path_id?path={path}&parent_id=0&is_create=1&app_ver={APP_VERSION}");
         parse_json(&self.get(WEB_API, &url)?)
+    }
+
+    /// 列目录的一页，返回原始应答。115 单页最多 1150 条。
+    pub fn list_page(&self, dir_id: i64, offset: usize) -> Result<Value> {
+        let url = format!(
+            "/files?aid=1&count_folders=1&limit={PAGE}&offset={offset}\
+             &record_open_time=1&show_dir=1&cid={dir_id}&cur=1&app_ver={APP_VERSION}"
+        );
+        check(parse_json(&self.get(WEB_API, &url)?)?)
     }
 
     /// 上传初始化：命中秒传时 115 直接入库，没命中时说明要怎么传。
