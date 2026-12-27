@@ -11,6 +11,7 @@ import builtins
 import copy
 import gc
 import glob
+import hashlib
 import inspect
 import json
 import math
@@ -22,7 +23,9 @@ import threading
 import time
 import types
 import urllib.error
+import urllib.parse
 import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 APP = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app")
 sys.path.insert(0, APP)
@@ -3617,10 +3620,6 @@ class _FakeOSS:
                     break
                 n += 1
 
-        async def oss_init(**kw):
-            return {"data": {"bucket": "b", "object": "o", "callback": {"cb": 1}},
-                    "url": "https://oss.example/o"}
-
         async def mp_init(url, **kw):
             return "upload-new"
 
@@ -3633,7 +3632,6 @@ class _FakeOSS:
         self.mods["p115client.tool"].P115MultipartUpload = MultipartUpload
         self.mods["p115oss"].oss_multipart_upload_init = mp_init
         self.mods["p115oss"].oss_multipart_upload_part_iter = part_iter
-        self.mods["p115oss"].upload_file_init = oss_init
         self.mods["p115oss.oss"].oss_url = lambda *a, **k: "https://oss.example/o"
 
     def __enter__(self):
@@ -3660,7 +3658,12 @@ def _bare_p115(store, partsize: int) -> P115:
     m = P115.__new__(P115)
     m.store = store
     m.partsize = partsize
-    m.client = types.SimpleNamespace(cookies="UID=x; CID=y")
+
+    async def upload_file_init(**kw):
+        return {"status": 1, "state": True, "reuse": False,
+                "bucket": "b", "object": "o", "callback": {"cb": 1}}
+
+    m.client = types.SimpleNamespace(cookies="UID=x; CID=y", upload_file_init=upload_file_init)
 
     async def passthrough(fn, what):
         return await fn()
@@ -6444,6 +6447,283 @@ def case_review_field_lookup():
     PASS.append("[91] 字段查询共享实现，保留两个入口、元数据对象身份及未知字段返回 None")
 
 
+class _Loopback115:
+    """本机回环服务器 + **真实的** p115client / p115oss，把发往 115 / 阿里云的请求改投到这里。
+
+    _FakeOSS 把 p115oss 的函数整个换掉，入参写错（少传 user_id/user_key、请求头不是字符串、
+    多传了底层不认识的参数）它一概看不出来。这里只替换最底层 request 的目标主机，
+    加密、签名、请求头、XML/JSON 解析全部走真实代码。
+    """
+
+    def __init__(self, init_status: int = 1):
+        self.init_status = init_status          # 初始化返回：1=要上传 2=秒传命中
+        self.business_error: dict | None = None  # 设了就让 115 的接口一律返回这份正文（HTTP 200）
+        self.complete_reply = (b'{"state":true,"data":{"pick_code":"b1demo8abc"}}', "application/json")
+        self.parts: dict[int, bytes] = {}
+        self.seen: list[dict] = []              # 每个请求的 主机 / 方法 / 路径 / 请求头
+        self.done: bytes | None = None
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                return
+
+            def _body(self) -> bytes:
+                if "chunked" not in (self.headers.get("Transfer-Encoding") or ""):
+                    return self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                out = b""
+                while True:
+                    n = int(self.rfile.readline().split(b";")[0], 16)
+                    out += self.rfile.read(n)
+                    self.rfile.readline()
+                    if not n:
+                        return out
+
+            def _reply(self, body: bytes, ctype: str = "application/json", **extra):
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
+                for k, v in extra.items():
+                    self.send_header(k.replace("_", "-"), v)
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _handle(self):
+                body = self._body()
+                host = self.headers.get("X-Orig-Host") or ""
+                url = urllib.parse.urlsplit(self.path)
+                qs = dict(urllib.parse.parse_qsl(url.query, keep_blank_values=True))
+                outer.seen.append({"host": host, "method": self.command, "path": url.path, "qs": qs,
+                                   "headers": {k.lower(): v for k, v in self.headers.items()}})
+                if outer.business_error and host.endswith("115.com"):
+                    return self._reply(json.dumps(outer.business_error).encode())
+                if url.path == "/files/uploadinfo":
+                    return self._reply(b'{"state":true,"user_id":100,"userkey":"abc123"}')
+                if url.path == "/4.0/initupload.php":
+                    cb = {"callback": "{}", "callback_var": "{}"}
+                    return self._reply(outer.encrypt(json.dumps(
+                        {"status": outer.init_status, "pickcode": "b1demo8abc", "bucket": "bkt",
+                         "object": "obj", "callback": cb}).encode()), "application/octet-stream")
+                if url.path == "/3.0/gettoken.php":
+                    return self._reply(json.dumps(
+                        {"StatusCode": "200", "AccessKeyId": "ak", "AccessKeySecret": "sk",
+                         "SecurityToken": "tok", "Expiration": "2999-01-01T00:00:00Z"}).encode())
+                if host.endswith("aliyuncs.com"):
+                    if self.command == "POST" and "uploads" in qs:
+                        return self._reply(b"<R><UploadId>up-1</UploadId></R>", "application/xml")
+                    if self.command == "GET":
+                        rows = "".join(f'<Part><PartNumber>{n}</PartNumber><ETag>"e"</ETag><Size>{len(b)}</Size></Part>'
+                                       for n, b in sorted(outer.parts.items()))
+                        return self._reply(f"<R><IsTruncated>false</IsTruncated>{rows}</R>".encode(),
+                                           "application/xml")
+                    if self.command == "PUT":
+                        outer.parts[int(qs["partNumber"])] = body
+                        return self._reply(b"", ETag=f'"{hashlib.md5(body).hexdigest().upper()}"',
+                                           x_oss_hash_crc64ecma="1")
+                    outer.done = b"".join(b for _, b in sorted(outer.parts.items()))
+                    return self._reply(*outer.complete_reply)
+                self.send_error(404)
+
+            do_GET = do_POST = do_PUT = _handle
+
+        self.srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.srv.daemon_threads = True
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+
+    @staticmethod
+    def encrypt(plain: bytes) -> bytes:
+        """按 115 的响应格式打包：2 字节长度 + 一个只含字面量的 LZ4 块，再 AES-CBC。"""
+        from p115cipher import AES_IV, AES_KEY
+        from p115cipher.util import aes_cbc_encrypt
+        n = len(plain)
+        head = bytes([min(n, 15) << 4])
+        if n >= 15:
+            head += b"\xff" * ((n - 15) // 255) + bytes([(n - 15) % 255])
+        block = head + plain
+        return bytes(aes_cbc_encrypt(len(block).to_bytes(2, "little") + block, AES_KEY, AES_IV))
+
+    def __enter__(self):
+        import p115oss.api as oss_api
+        import urllib3_future_request as u3
+        oss_api._UPLOAD_TOKEN.clear()
+        self.u3, self.real = u3, u3.request
+        port = self.srv.server_address[1]
+
+        def request(url="", *a, headers=None, **kw):
+            u = urllib.parse.urlsplit(str(url))
+            headers = dict(headers or {})
+            headers["x-orig-host"] = u.netloc
+            return self.real(u._replace(scheme="http", netloc=f"127.0.0.1:{port}").geturl(),
+                             *a, headers=headers, **kw)
+
+        u3.request = request
+        return self
+
+    def __exit__(self, *exc):
+        import p115oss.api as oss_api
+        oss_api._UPLOAD_TOKEN.clear()
+        self.u3.request = self.real
+        self.srv.shutdown()
+        self.srv.server_close()
+
+
+async def case_multipart_real_library():
+    """[92] 普通上传走真实的 p115client / p115oss（回环服务器），不再只靠函数替身。
+
+    原来初始化没传 user_id / user_key，p115oss 会改走需要 authorization 头的开放接口
+    （proapi.115.com），必然失败；_FakeOSS 换掉了整个函数，所以一直没测出来。
+    """
+    cfg, store, mgr, up, tmp, src = make_env(stable_rounds=0)
+    try:
+        cfg["p115"]["cookie"] = "UID=100_A1_1; CID=c; SEID=s; KID=k"
+        cfg["upload"]["partsize_mb"] = 1
+        cfg["upload"]["init_min_interval"] = 0
+        mib = 1024 * 1024
+        content = os.urandom(2 * mib + 777)
+        path = os.path.join(src, "片.mkv")
+        with open(path, "wb") as f:
+            f.write(content)
+        store.add(path, len(content), os.path.getmtime(path))
+
+        with _Loopback115() as net:
+            res = await P115(cfg, store).multipart(path, 5, "A" * 40, store.get(path))
+            hosts = [x["host"] for x in net.seen]
+            assert "proapi.115.com" not in hosts, "还在走需要 authorization 的开放接口"
+            assert "uplb.115.com" in hosts, hosts
+            assert net.done == content, "云端拼出来的内容与本地不一致"
+            assert sorted(net.parts) == [1, 2, 3]
+            assert res.get("file_id") == "b1demo8abc", res
+            oss = [x for x in net.seen if x["host"].endswith("aliyuncs.com")]
+            assert oss and all(x["headers"].get("authorization", "").startswith("OSS ak:") for x in oss)
+            assert not any("SEID" in x["headers"].get("cookie", "") for x in oss), "115 cookie 发给了阿里云"
+            assert store.get(path)["upload_id"] == "up-1"
+
+        # 断点续传：云端已有第 1 块，只补传剩下的
+        with _Loopback115() as net:
+            net.parts[1] = content[:mib]
+            await P115(cfg, store).multipart(path, 5, "A" * 40, store.get(path))
+            assert net.done == content
+            puts = [x["qs"]["partNumber"] for x in net.seen if x["method"] == "PUT"]
+            assert puts == ["2", "3"], puts
+
+        # 等待期间云端有了同样的文件：初始化直接秒传命中，不该再传数据
+        store.set(path, upload_id=None, upload_oss_url=None, upload_callback=None)
+        with _Loopback115(init_status=2) as net:
+            res = await P115(cfg, store).multipart(path, 5, "A" * 40, store.get(path))
+            assert res.get("file_id") == "b1demo8abc", res
+            assert not [x for x in net.seen if x["host"].endswith("aliyuncs.com")], "已命中还在上传"
+
+        # 115 的应答没标成 application/json，正文仍是成功的 JSON：不能误判成失败
+        for ctype in ("text/html; charset=utf-8", "application/octet-stream"):
+            store.set(path, upload_id=None, upload_oss_url=None, upload_callback=None)
+            with _Loopback115() as net:
+                net.complete_reply = (net.complete_reply[0], ctype)
+                res = await P115(cfg, store).multipart(path, 5, "A" * 40, store.get(path))
+                assert res.get("file_id") == "b1demo8abc", (ctype, res)
+
+        # 数据传完了但 115 没确认入库：必须报错，不能当成功（否则「传完删本地」会丢文件）
+        for reply in ((b"<Error><Code>CallbackFailed</Code></Error>", "application/xml"),
+                      (b'{"state":false,"message":"x","code":10002}', "application/json")):
+            store.set(path, upload_id=None, upload_oss_url=None, upload_callback=None)
+            with _Loopback115() as net:
+                net.complete_reply = reply
+                try:
+                    res = await P115(cfg, store).multipart(path, 5, "A" * 40, store.get(path))
+                except Exception:  # noqa: BLE001
+                    pass
+                else:
+                    raise AssertionError(f"115 没确认入库却当成功：{res}")
+        PASS.append("[92] 普通上传走真实 p115client/p115oss + 回环服务器：初始化用账号接口而非开放接口，"
+                    "分块内容逐字节一致、断点只补传剩余块、初始化即命中时不再上传、115 cookie 不发给阿里云、"
+                    "115 没确认入库时报错")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+async def case_auth_error_in_body():
+    """[93] 115 用 HTTP 200 + state:false 报登录失效时，建目录和上传初始化都要认得出来。
+
+    原来建目录得到 RuntimeError「无法解析 cid」、初始化得到 KeyError 'status'，
+    断路器都认不出：前者 3 次后把文件标成「错误」，后者被当成「秒传未命中」。
+    """
+    import uploader as upmod
+    cfg, store, mgr, up, tmp, src = make_env(stable_rounds=0, fail_first=0, mode="rapid_only")
+    try:
+        cfg["p115"]["cookie"] = "UID=100_A1_1; CID=c; SEID=s; KID=k"
+        cfg["upload"]["init_min_interval"] = 0
+        path = write_file(src, "剧/E01.mkv", 1024 * 1024)
+        scanner.scan_once(store, cfg)
+        await sha1_of(path, store.get(path), store)
+
+        with _Loopback115() as net:
+            real = P115(cfg, store)
+            for body in ({"state": False, "errno": 99, "error": "请重新登录"},
+                         {"state": False, "errno": 990001, "error": "登陆超时，请重新登陆。"}):
+                net.business_error = body
+                for what, call in (("建目录", lambda: real.ensure_pid("/甲/乙")),
+                                   ("初始化", lambda: real.rapid(path, 1024 * 1024, "A" * 40, 0))):
+                    try:
+                        await call()
+                    except Exception as exc:  # noqa: BLE001
+                        assert p115.is_auth_error(exc), f"{what} 没认出登录失效：{exc!r}"
+                    else:
+                        raise AssertionError(f"{what} 没有报错")
+            # 限频照旧认成限频，不要误判成登录失效
+            net.business_error = {"state": False, "errno": 590075, "error": "操作太频繁，请稍候再试"}
+            try:
+                await real.ensure_pid("/甲/乙")
+            except Exception as exc:  # noqa: BLE001
+                assert p115.is_rate_limited(exc) and not p115.is_auth_error(exc), repr(exc)
+            else:
+                raise AssertionError("限频没有报错")
+
+            # 走完整调度：3 轮以上也不标「错误」，断路器合上
+            net.business_error = {"state": False, "errno": 99, "error": "请重新登录"}
+            up2 = Uploader(cfg, store, real)
+            for _ in range(4):
+                store.set(path, status="待重试", next_retry_at=0)
+                if upmod._SHARED["auth_fail"]:
+                    upmod._SHARED["auth_fail"]["next_probe"] = 0
+                up2.dispatch()
+                for _ in range(200):
+                    await asyncio.sleep(0.02)
+                    if not up2._active:
+                        break
+            rec = store.get(path)
+            assert upmod._SHARED["auth_fail"], "断路器没合上"
+            assert rec["status"] == "待重试" and (rec["retry_count"] or 0) == 0, rec
+            assert "登录失效" in (rec["message"] or ""), rec
+        PASS.append("[93] HTTP 200 + state:false 的登录失效：建目录和上传初始化都能认出来，"
+                    "暂停等换 cookie，不标「错误」也不算未命中；限频不受影响")
+    finally:
+        upmod._SHARED["auth_fail"] = None
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def case_notify_on_yaml_key():
+    """[94] 手写的 `on: both`（YAML 把不带引号的 on 读成 True）要真正生效。"""
+    tmp = tempfile.mkdtemp(prefix="upilot-test-")
+    saved = cfgmod.CONFIG_PATH
+    try:
+        cfgmod.CONFIG_PATH = type(saved)(os.path.join(tmp, "config.yaml"))
+        for text, want in (("notify:\n  on: both\n", "both"),
+                           ("notify:\n  'on': uploaded\n", "uploaded"),
+                           # 旧版面板保存过的文件会同时有两个键：以面板写的为准
+                           ("notify:\n  'on': uploaded\n  true: both\n", "uploaded"),
+                           ("notify:\n  enabled: false\n", "rapid_hit")):
+            cfgmod.CONFIG_PATH.write_text(text, encoding="utf-8")
+            cfg = cfgmod.load()
+            assert cfg["notify"]["on"] == want and True not in cfg["notify"], (text, cfg["notify"])
+            cfgmod.save(cfg)
+            assert cfgmod.load()["notify"]["on"] == want, "保存后再读变了"
+        PASS.append("[94] 手写 notify.on 生效；旧文件里两个键并存时以面板写的为准，保存后不再残留 true 键")
+    finally:
+        cfgmod.CONFIG_PATH = saved
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 async def main():
     await case_folder_and_rapid_hit()
     await case_review_file_identity()
@@ -6532,6 +6812,9 @@ async def main():
     case_retry_status_copy()
     case_mobile_panel_buttons()
     await case_review_fixes()
+    await case_multipart_real_library()
+    await case_auth_error_in_body()
+    case_notify_on_yaml_key()
     # 兜底：清掉遗留的测试临时目录（SQLite 句柄在 GC 后才释放，所以要重试几次）
     for _ in range(3):
         left = [d for d in glob.glob(os.path.join(tempfile.gettempdir(), "upilot-test-*")) if os.path.isdir(d)]

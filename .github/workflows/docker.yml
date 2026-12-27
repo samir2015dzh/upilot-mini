@@ -47,7 +47,7 @@ jobs:
       - name: 依赖能正常导入（锁定版本自检）
         run: |
           cd app
-          python -c "from p115client import P115Client; from p115client.tool import P115MultipartUpload; from p115oss import oss_multipart_upload_init, oss_multipart_upload_part_iter, upload_file_init; from p115oss.oss import oss_url; print('ok')"
+          python -c "from p115client import P115Client, check_response; from p115cipher import ecdh_aes_decrypt; from p115client.tool import P115MultipartUpload; from p115oss import oss_multipart_upload_init, oss_multipart_upload_part_iter; from p115oss.oss import oss_url; print('ok')"
       - name: Offline tests
         run: python tests/test_flow.py
 

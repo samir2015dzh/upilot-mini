@@ -345,6 +345,19 @@ def ensure_config() -> Path:
     return CONFIG_PATH
 
 
+def _fix_yaml_on(user: dict) -> None:
+    """YAML 1.1 把不带引号的键 `on` 读成布尔 True：手写的 `on: both` 会落到键 True 上，
+    程序查 "on" 时只拿到默认值。这里还原成字符串键。
+
+    两个键都在（旧版面板保存过的文件）时，以带引号的 'on' 为准：那是面板写的，
+    也是这些文件一直以来实际生效的值。
+    """
+    notify = user.get("notify")
+    if isinstance(notify, dict) and True in notify:
+        value = notify.pop(True)
+        notify.setdefault("on", value)
+
+
 def load() -> dict:
     """读配置。格式不对或关键项无法使用时抛 ConfigError（中文说明，不带 traceback）。
 
@@ -370,6 +383,7 @@ def load() -> dict:
         raise ConfigError(
             f"配置文件 {CONFIG_PATH} 的顶层应该是一组键值，现在是 {type(user).__name__}。"
         )
+    _fix_yaml_on(user)
     cfg = _merge(DEFAULTS, user)
     for key, label in _SECTION_LABELS.items():
         if not isinstance(cfg.get(key), dict):
