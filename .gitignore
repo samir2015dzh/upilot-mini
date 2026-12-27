@@ -8,3 +8,4 @@ state.db-shm
 .venv/
 venv/
 .DS_Store
+rust/target/

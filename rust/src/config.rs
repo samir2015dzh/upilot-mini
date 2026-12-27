@@ -1,0 +1,435 @@
+//! 配置加载与启动前检查。默认值和字段表放在 `data/*.json`，由 Python 版导出，parity.py 会检查没有走样。
+
+use std::collections::HashSet;
+use std::env;
+use std::fs;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
+
+use crate::value::{Map, Value};
+use crate::yaml;
+
+// JSON 是 YAML 的子集，直接用同一个解析器读
+static DEFAULTS: LazyLock<Map> = LazyLock::new(|| match embedded("defaults.json") {
+    Value::Map(m) => m,
+    _ => unreachable!("defaults.json 顶层必须是对象"),
+});
+static FIELDS: LazyLock<Vec<Field>> = LazyLock::new(load_fields);
+const EXAMPLE: &str = include_str!("../../config/config.example.yaml");
+
+const SECTIONS: [(&str, &str); 8] = [
+    ("paths", "目录设置（paths）"),
+    ("p115", "115 账号（p115）"),
+    ("scan", "扫描（scan）"),
+    ("upload", "上传（upload）"),
+    ("retry", "重试（retry）"),
+    ("http", "网页面板（http）"),
+    ("notify", "通知（notify）"),
+    ("state", "状态库（state）"),
+];
+
+fn embedded(name: &str) -> Value {
+    let text = match name {
+        "defaults.json" => include_str!("../data/defaults.json"),
+        _ => include_str!("../data/fields.json"),
+    };
+    yaml::parse(text).expect("内置数据文件必须能解析")
+}
+
+/// 设置页字段里启动检查要用到的部分。
+struct Field {
+    key: String,
+    label: String,
+    kind: String,
+    min: Option<f64>,
+    max: Option<f64>,
+    options: Vec<String>,
+}
+
+fn load_fields() -> Vec<Field> {
+    let list = |v: Option<&Value>| match v {
+        Some(Value::List(l)) => l.clone(),
+        _ => Vec::new(),
+    };
+    let Value::List(groups) = embedded("fields.json") else {
+        unreachable!("fields.json 顶层必须是数组")
+    };
+    let mut out = Vec::new();
+    for f in groups.iter().flat_map(|g| list(g.dig("fields"))) {
+        let text = |k: &str| f.dig(k).map(Value::to_string).unwrap_or_default();
+        out.push(Field {
+            key: text("key"),
+            label: text("label"),
+            kind: text("type"),
+            min: f.dig("min").and_then(Value::to_f64),
+            max: f.dig("max").and_then(Value::to_f64),
+            options: list(f.dig("options"))
+                .iter()
+                .filter_map(|o| Some(o.dig("value")?.to_string()))
+                .collect(),
+        });
+    }
+    out
+}
+
+fn merge(base: &Map, over: Map) -> Map {
+    let mut out = base.clone();
+    for (k, v) in over.0 {
+        let v = match (out.get(&k), v) {
+            (Some(Value::Map(b)), Value::Map(o)) => Value::Map(merge(b, o)),
+            (_, v) => v,
+        };
+        out.insert(k, v);
+    }
+    out
+}
+
+pub fn config_path() -> PathBuf {
+    env::var_os("UPILOT_CONFIG").map_or_else(|| "/config/config.yaml".into(), PathBuf::from)
+}
+
+/// 首次启动时写一份示例配置，并把权限收紧到只有本人可读（里面有 cookie 和密码）。
+fn ensure_config(path: &Path) -> std::io::Result<()> {
+    if !path.exists() {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(EXAMPLE.as_bytes())?;
+    }
+    // 有的挂载不支持改权限，尽力而为
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    root: Value,
+}
+
+impl Config {
+    /// 读配置。出错时返回给用户看的中文说明，可能有多行。
+    pub fn load() -> Result<Self, String> {
+        Self::load_from(&config_path())
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self, String> {
+        let shown = path.display();
+        let cannot_read = |e: std::io::Error| format!("读不了配置文件 {shown}：{e}");
+        ensure_config(path).map_err(cannot_read)?;
+        let text = fs::read_to_string(path).map_err(cannot_read)?;
+        let user = yaml::parse(&text).map_err(|e| {
+            format!("配置文件 {shown} 不是合法的 YAML，请检查缩进和标点。\n细节：{e}")
+        })?;
+        let mut user = match user {
+            Value::Null => Map::default(),
+            Value::Map(m) => m,
+            other => {
+                return Err(format!(
+                    "配置文件 {shown} 的顶层应该是一组键值，现在是 {}。",
+                    other.type_name()
+                ));
+            }
+        };
+        fix_yaml_on(&mut user);
+        let mut root = merge(&DEFAULTS, user);
+        for (key, label) in SECTIONS {
+            if root.get(key).and_then(Value::as_map).is_none() {
+                return Err(format!("{label} 应该是一组设置，请检查 {shown}。"));
+            }
+        }
+        for (var, section, key) in [
+            ("P115_COOKIE", "p115", "cookie"),
+            ("UPILOT_SOURCE", "paths", "source"),
+            ("UPILOT_TARGET_ROOT", "paths", "target_root"),
+        ] {
+            let val = env::var(var).unwrap_or_default();
+            if !val.trim().is_empty()
+                && let Some(m) = root.get_mut(section).and_then(Value::as_map_mut)
+            {
+                m.insert(key, Value::Str(val.trim().into()));
+            }
+        }
+        let cfg = Self {
+            root: Value::Map(root),
+        };
+        let (errors, _) = cfg.inspect();
+        if !errors.is_empty() {
+            let lines: Vec<_> = errors.iter().map(|e| format!("- {e}")).collect();
+            return Err(format!(
+                "配置有问题，没法启动：\n{}\n请检查 {shown}。",
+                lines.join("\n")
+            ));
+        }
+        Ok(cfg)
+    }
+
+    pub fn root(&self) -> &Value {
+        &self.root
+    }
+
+    /// 文字类设置：没写、写成空都返回空串。
+    pub fn text(&self, key: &str) -> String {
+        match self.root.dig(key) {
+            Some(v) if v.truthy() => v.to_string(),
+            _ => String::new(),
+        }
+    }
+
+    /// 数字类设置：没写或写成 null 时用默认值。
+    fn number(&self, key: &str) -> f64 {
+        let default = || {
+            let section = key.split_once('.')?;
+            DEFAULTS.get(section.0)?.dig(section.1)?.to_f64()
+        };
+        self.root
+            .dig(key)
+            .and_then(Value::to_f64)
+            .or_else(default)
+            .unwrap_or(0.0)
+    }
+
+    /// 列表类设置。面板和启动检查都允许写成一行「.mkv, .mp4」，这里一并拆开。
+    fn list(&self, key: &str) -> Vec<String> {
+        let items: Vec<String> = match self.root.dig(key) {
+            Some(Value::List(l)) => l.iter().map(Value::to_string).collect(),
+            Some(Value::Str(s)) => s
+                .split(|c: char| c.is_whitespace() || ",，;；".contains(c))
+                .map(String::from)
+                .collect(),
+            _ => Vec::new(),
+        };
+        items.into_iter().filter(|s| !s.trim().is_empty()).collect()
+    }
+
+    /// 启动时要打出来的提醒（监控目录还不在、还没填 cookie 等）。
+    pub fn warnings(&self) -> Vec<String> {
+        self.inspect().1
+    }
+
+    /// 检查配置，返回 (错误, 警告)。有错误就不该启动。
+    fn inspect(&self) -> (Vec<String>, Vec<String>) {
+        let mut errors = Vec::new();
+        let mut warnings = Vec::new();
+        for f in FIELDS.iter() {
+            match self.root.dig(&f.key) {
+                None | Some(Value::Null) => {}
+                Some(raw) => check_field(f, raw, &mut errors, &mut warnings),
+            }
+        }
+
+        let src = self.text("paths.source");
+        let src = src.trim();
+        if src.is_empty() {
+            errors.push(
+                "没有指定监控目录（paths.source）。请在配置里填，或设环境变量 UPILOT_SOURCE。"
+                    .into(),
+            );
+        } else if !Path::new(src).is_dir() {
+            warnings.push(format!(
+                "监控目录还不存在：{src}。目录挂上来之前不会处理文件。"
+            ));
+        }
+        match self.root.dig("state.db") {
+            None | Some(Value::Null | Value::Str(_)) => {}
+            Some(v) => errors.push(format!(
+                "状态库路径（state.db）应该是文字路径，现在是 {}。",
+                v.type_name()
+            )),
+        }
+        if self.text("p115.cookie").trim().is_empty()
+            && self.text("p115.cookie_from").trim().is_empty()
+        {
+            warnings.push(
+                "还没有 115 登录凭证（p115.cookie 为空）。可以在面板里粘贴，或设置环境变量 P115_COOKIE。"
+                    .into(),
+            );
+        }
+        (errors, warnings)
+    }
+}
+
+/// YAML 1.1 把不带引号的键 `on` 读成布尔 True，手写的 `on: both` 会落到键 "True" 上。
+/// 两个键都在时（旧版面板保存过的文件）以 'on' 为准，那才是一直实际生效的值。
+fn fix_yaml_on(user: &mut Map) {
+    if let Some(notify) = user.get_mut("notify").and_then(Value::as_map_mut)
+        && let Some(v) = notify.remove("True")
+        && !notify.contains("on")
+    {
+        notify.insert("on", v);
+    }
+}
+
+fn check_field(f: &Field, raw: &Value, errors: &mut Vec<String>, warnings: &mut Vec<String>) {
+    let name = format!("{}（{}）", f.label, f.key);
+    let shown = raw.py_repr();
+    match f.kind.as_str() {
+        "int" | "float" => {
+            let Some(num) = raw.to_f64() else {
+                errors.push(format!("{name} 应该是数字，现在是 {shown}。"));
+                return;
+            };
+            if !num.is_finite() {
+                errors.push(format!("{name} 不能是无穷大或非数字。"));
+                return;
+            }
+            if f.kind == "int" && num.fract().abs() > 1e-9 {
+                errors.push(format!("{name} 应该是整数，现在是 {shown}。"));
+                return;
+            }
+            // 超出设置页范围只警告；真会跑不起来的值才拦（比如并发 0 会卡住）
+            let hard = match f.key.as_str() {
+                "scan.interval_seconds" if num < 1.0 => Some("至少是 1 秒"),
+                "scan.stable_rounds" | "upload.concurrency" if num < 1.0 => Some("至少是 1"),
+                "http.port" if !(1.0..=65535.0).contains(&num) => Some("应在 1 到 65535 之间"),
+                "scan.min_size_mb" if num < 0.0 => Some("不能是负数"),
+                _ => None,
+            };
+            if let Some(rule) = hard {
+                errors.push(format!("{name} {rule}，现在是 {raw}。"));
+                return;
+            }
+            if let Some(lo) = f.min.filter(|lo| num < *lo) {
+                warnings.push(format!("{name} 建议至少是 {lo}，现在是 {raw}，仍会启动。"));
+            }
+            if let Some(hi) = f.max.filter(|hi| num > *hi) {
+                warnings.push(format!("{name} 建议不超过 {hi}，现在是 {raw}，仍会启动。"));
+            }
+        }
+        "bool" => {
+            let ok = match raw {
+                Value::Bool(_) => true,
+                Value::Int(_) | Value::Float(_) => matches!(raw.to_f64(), Some(0.0 | 1.0)),
+                Value::Str(s) => ["true", "false", "yes", "no", "on", "off", "1", "0"]
+                    .contains(&s.trim().to_lowercase().as_str()),
+                _ => false,
+            };
+            if !ok {
+                errors.push(format!("{name} 应该是 true 或 false，现在是 {shown}。"));
+            }
+        }
+        "list" => {
+            let ok = match raw {
+                Value::Str(_) => true,
+                Value::List(l) => !l
+                    .iter()
+                    .any(|x| matches!(x, Value::List(_) | Value::Map(_))),
+                _ => false,
+            };
+            if !ok {
+                errors.push(format!(
+                    "{name} 应该是一串文字（列表或逗号分隔），现在格式不对。"
+                ));
+            }
+        }
+        "select" => {
+            if !f.options.is_empty() && !f.options.contains(&raw.to_string().trim().to_string()) {
+                warnings.push(format!(
+                    "{name} 的值 {shown} 不在可选范围（{}），程序会按默认值处理。",
+                    f.options.join(" / ")
+                ));
+            }
+        }
+        "map" => {
+            let Value::List(items) = raw else {
+                errors.push(format!("{name} 应该是列表，每一项包含 from 和 to。"));
+                return;
+            };
+            for (i, item) in items.iter().enumerate() {
+                if item.dig("from").is_none() || item.dig("to").is_none() {
+                    errors.push(format!(
+                        "{name} 第 {} 条格式不对，需要同时有 from 和 to。",
+                        i + 1
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 扫描要用的设置，已经规整成可以直接比较的形式。
+#[derive(Clone, Debug)]
+pub struct ScanSettings {
+    pub source: String,
+    pub ignore_suffixes: HashSet<String>,
+    /// 空 = 不过滤
+    pub include_suffixes: HashSet<String>,
+    pub exclude_dirs: Vec<String>,
+    pub stable_rounds: i64,
+    pub min_bytes: f64,
+}
+
+impl ScanSettings {
+    pub fn new(cfg: &Config) -> Self {
+        let lower = |key| {
+            cfg.list(key)
+                .iter()
+                .map(|s| s.to_lowercase())
+                .collect::<HashSet<_>>()
+        };
+        Self {
+            source: cfg.text("paths.source"),
+            ignore_suffixes: lower("scan.ignore_suffixes"),
+            include_suffixes: lower("scan.include_suffixes"),
+            exclude_dirs: cfg
+                .list("scan.exclude_dirs")
+                .iter()
+                .map(|d| d.trim_matches(['/', '\\']).replace('\\', "/"))
+                .filter(|d| !d.is_empty())
+                .collect(),
+            stable_rounds: cfg.number("scan.stable_rounds") as i64,
+            min_bytes: cfg.number("scan.min_size_mb") * 1024.0 * 1024.0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(text: &str) -> Result<Config, String> {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        fs::write(&path, text).unwrap();
+        Config::load_from(&path)
+    }
+
+    #[test]
+    fn first_start_writes_private_example() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub/config.yaml");
+        let cfg = Config::load_from(&path).unwrap();
+        assert_eq!(cfg.text("paths.target_root"), "/UPILOT-mini");
+        assert_eq!(fs::read_to_string(&path).unwrap(), EXAMPLE);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn one_line_suffix_list_works() {
+        let cfg = load("scan:\n  include_suffixes: .MKV, .mp4\n  min_size_mb: null\n").unwrap();
+        let s = ScanSettings::new(&cfg);
+        assert_eq!(
+            s.include_suffixes,
+            [".mkv", ".mp4"].map(String::from).into()
+        );
+        assert_eq!((s.stable_rounds, s.min_bytes), (2, 0.0));
+    }
+
+    #[test]
+    fn bad_values_are_explained() {
+        let e = load("scan:\n  stable_rounds: 0\n  interval_seconds: abc\n").unwrap_err();
+        assert!(e.contains("至少是 1，现在是 0。"), "{e}");
+        assert!(e.contains("应该是数字，现在是 'abc'。"), "{e}");
+        assert!(load("scan: 3\n").unwrap_err().contains("扫描（scan）"));
+    }
+}
