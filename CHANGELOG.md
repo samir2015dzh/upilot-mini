@@ -20,6 +20,12 @@ docker pull samir2013dzh/upilot-mini:sha-b5e5622
 
 ### 稳定性与安全
 
+- **修复 `--dry-run` 会删除真实文件**：开着 `delete_after_upload` 时，模拟的「秒传命中」会把本地源文件真的删掉，而文件并没有上传。同时它把模拟结果写进了真正的状态库，那些文件会被当成「已上传」而不再处理。现在自检只在状态库的临时副本上运行，不删文件、不发通知。以前用真实配置跑过自检的，可以这样列出被误标的文件（只读），再到面板里对它们点「重新排队」：
+
+  ```bash
+  docker compose exec upilot-mini python -c "import sqlite3; [print(*r) for r in sqlite3.connect('/config/state.db').execute(\"SELECT CASE source_deleted WHEN 1 THEN '本地文件已被删' ELSE '本地文件还在' END, path FROM files WHERE file_id LIKE 'stub%'\")]"
+  ```
+
 - 修复普通上传（`rapid_then_upload`）的初始化走错接口：原来会去调需要授权头的开放接口，现在与秒传用同一个账号接口。默认的「仅秒传」不受影响。
 - 普通上传传完后，要 115 确认入库才算成功；没确认会报错重试，不会再标「已上传」并删除本地文件。
 - cookie 失效时，建目录和上传初始化也能认出来：暂停并提示更新 cookie，不再把文件标成「错误」或算作未命中。
