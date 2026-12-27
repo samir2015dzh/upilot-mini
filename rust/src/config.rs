@@ -198,7 +198,16 @@ impl Config {
 
     pub fn load_from(path: &Path) -> Result<Self, String> {
         let shown = path.display();
-        let cannot_read = |e: std::io::Error| format!("读不了配置文件 {shown}：{e}");
+        let cannot_read = |e: std::io::Error| {
+            let hint = match e.kind() {
+                std::io::ErrorKind::PermissionDenied => {
+                    "\n没有权限。在容器里运行的话，把宿主机上的配置目录交给 uid 1000：\
+                     sudo chown -R 1000:1000 <配置目录>"
+                }
+                _ => "",
+            };
+            format!("读不了配置文件 {shown}：{e}{hint}")
+        };
         ensure_config(path).map_err(cannot_read)?;
         let text = fs::read_to_string(path).map_err(cannot_read)?;
         let user = yaml::parse(&text).map_err(|e| {

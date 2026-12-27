@@ -1,0 +1,23 @@
+# 试跑 Rust 版用。和 Python 版并排运行，配置和状态库都分开，互不影响。步骤见 README.md 的「试用」。
+services:
+  upilot-mini-rust:
+    # :rust 会跟着新版本变；要固定版本就用 :rust-sha-<提交前 7 位>
+    image: samir2013dzh/upilot-mini:rust
+    container_name: upilot-mini-rust
+    restart: unless-stopped
+    environment:
+      - TZ=Asia/Shanghai
+      # 故意不在这里传 cookie：先在面板里改好 115 目录，再填 cookie，免得一启动就往默认目录传
+    volumes:
+      # 单独的配置目录。不要和 Python 版共用：两版不能同时跑同一个状态库
+      - ./config-rust:/config
+      # 先挂一个小文件夹。只读（ro），程序想删也删不掉本地文件
+      - /path/to/small/folder:/media/source:ro
+    ports:
+      # 面板：http://127.0.0.1:9845
+      - "127.0.0.1:9845:9844"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

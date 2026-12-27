@@ -10,9 +10,37 @@
 | 3 | 洗版清理和同集巡检 | 演练完成，与 Python 版一致；真删还没有 |
 | 4 | 网页面板、`/health`、`healthcheck` | 完成 |
 | 5 | 扫码登录、通知、普通上传（分块、断点续传） | 完成，待真实账号试跑 |
-| 6 | 单独的镜像标签试跑，稳定后替换 | 未开始 |
+| 6 | 单独的镜像标签 `:rust` 试跑，稳定后替换 | 试跑中 |
 
 ## 试用
+
+和 Python 版并排跑，配置和状态库都分开，不影响正在用的那个。镜像支持 amd64 和 arm64。
+
+1. 下载 [`docker-compose.yml`](docker-compose.yml)，把 `/path/to/small/folder` 换成一个**小文件夹**。然后建配置目录并启动：
+
+   ```bash
+   mkdir -p config-rust && sudo chown 1000:1000 config-rust
+   ```
+
+   ```bash
+   docker compose up -d
+   ```
+
+2. 打开 `http://127.0.0.1:9845`，先在设置里把 115 目标目录改成一个测试目录，例如 `/UPILOT-rust-test`，
+   并清空目录映射。**最后再填 cookie**，保存后马上开始传。可以直接用 Python 版正在用的那个 cookie，不用重新登录。
+3. 观察：文件有没有出现在 115 的测试目录里、面板和日志里有没有报错。
+
+   ```bash
+   docker compose logs -f
+   ```
+
+不想用了就停掉，Python 版不受影响：
+
+```bash
+docker compose down
+```
+
+### 自己编译
 
 ```bash
 cd rust && cargo build --release
@@ -40,6 +68,7 @@ export UPILOT_CONFIG=/path/config.yaml
 cd rust
 cargo test
 cargo build --bins --examples
+tests/image.sh <镜像>            # 镜像冒烟测试，需要 Docker
 python tests/parity.py          # 配置、扫描、集数识别：与 Python 版逐项比对，只需要 PyYAML
 python tests/parity_cleanup.py  # 洗版：Python 真的会删哪些，Rust 就必须列出哪些
 python tests/parity_upload.py   # 秒传：协议数据和完整流程
@@ -60,7 +89,14 @@ p115 是 Python 库，Rust 版要自己维护协议代码。`.github/workflows/p
 对比我们用到的函数，以及用最新版 p115 生成加密、签名和错误码数据让 Rust 版核对。
 有变化或不一致就开 issue，**由人确认后再改**，不会自动改代码或发布。
 
+## 发布镜像
+
+只能手动发布，合并代码不会自动推：GitHub 仓库页 → Actions →「Rust 版测试」→ Run workflow，分支选 `main`，勾选 publish。
+全部测试和两种架构的镜像试跑都通过后，才会推送 `:rust` 和 `:rust-sha-<提交前 7 位>`，不碰 Python 版的 `:latest`。
+
 ## 许可证
 
-`src/cipher.rs` 移植自 p115cipher（GPLv3），文件头已注明。GPLv3 要求对外发布的程序整体按 GPLv3 开源，
-所以在发布 Rust 版镜像之前，要先给本仓库选定兼容的许可证，或取得原作者的许可。
+GPLv3，全文见仓库根目录的 [`LICENSE`](../LICENSE)。
+
+`src/cipher.rs` 移植自 p115cipher 0.0.6。它的许可证全文和源码里写的是 GPLv3，PyPI 上的信息却写着 MIT，
+这里按更严格的 GPLv3 处理。镜像里的 `/usr/share/doc/upilot-mini/` 附有许可证，以及用到的开源库各自的许可证。
