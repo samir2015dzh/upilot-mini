@@ -134,6 +134,22 @@ impl Value {
     }
 }
 
+impl From<serde_json::Value> for Value {
+    fn from(v: serde_json::Value) -> Self {
+        use serde_json::Value as Json;
+        match v {
+            Json::Null => Value::Null,
+            Json::Bool(b) => Value::Bool(b),
+            Json::Number(n) => n
+                .as_i64()
+                .map_or_else(|| Value::Float(n.as_f64().unwrap_or(f64::NAN)), Value::Int),
+            Json::String(s) => Value::Str(s),
+            Json::Array(l) => Value::List(l.into_iter().map(Value::from).collect()),
+            Json::Object(m) => Value::Map(Map(m.into_iter().map(|(k, v)| (k, v.into())).collect())),
+        }
+    }
+}
+
 /// Python 的 `str(x)`。
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

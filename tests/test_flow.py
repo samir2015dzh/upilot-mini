@@ -6724,6 +6724,55 @@ def case_notify_on_yaml_key():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def case_dry_run_touches_nothing_real():
+    """[95] --dry-run 用真实配置跑也不能删源文件、改真状态库或写备份（模拟命中 ≠ 传上去了）。"""
+    import signal
+    import subprocess
+
+    tmp = tempfile.mkdtemp(prefix="upilot-test-")
+    try:
+        src, db, tmpdir = (os.path.join(tmp, n) for n in ("src", "state.db", "tmp"))
+        os.makedirs(src)
+        os.makedirs(tmpdir)
+        path = os.path.join(src, "a.mkv")
+        with open(path, "wb") as f:
+            f.write(b"content")
+        store = Store(db)
+        st = os.stat(path)
+        store.add(path, st.st_size, st.st_mtime)
+        store.db.close()
+        conf = os.path.join(tmp, "config.yaml")
+        with open(conf, "w", encoding="utf-8") as f:
+            f.write(f"paths: {{source: {src}, target_root: /T}}\nstate: {{db: {db}}}\n"
+                    "scan: {interval_seconds: 2, stable_rounds: 1}\nretry: {interval_seconds: 1}\n"
+                    "upload: {delete_after_upload: true}\nhttp: {enabled: false}\n")
+        app = os.path.dirname(os.path.abspath(cfgmod.__file__))
+        env = {k: v for k, v in os.environ.items() if k not in ("UPILOT_SOURCE", "UPILOT_TARGET_ROOT")}
+        proc = subprocess.Popen([sys.executable, os.path.join(app, "main.py"), "--dry-run"],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                                env={**env, "UPILOT_CONFIG": conf, "TMPDIR": tmpdir, "PYTHONUNBUFFERED": "1",
+                                     "PYTHONIOENCODING": "utf-8"})
+        watchdog = threading.Timer(40, proc.kill)
+        watchdog.start()
+        log = ""
+        for line in proc.stdout:
+            log += line
+            if "秒传命中：a.mkv" in line:
+                time.sleep(0.5)                 # 原来的删除就紧跟在命中之后
+                proc.send_signal(signal.SIGTERM)
+        assert proc.wait() == 0 and "秒传命中：a.mkv" in log, log
+        watchdog.cancel()
+        assert os.path.exists(path), "dry-run 删掉了真实的源文件"
+        store = Store(db)
+        rec = store.get(path)
+        store.db.close()
+        assert rec["status"] == "待处理" and not rec["sha1"], "模拟结果写进了真状态库"
+        assert not os.path.exists(db + ".bak") and not os.listdir(tmpdir)
+        PASS.append("[95] --dry-run 在状态库副本上演练：不删源文件、不改真状态库、不写备份，临时副本退出即清")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 async def main():
     await case_folder_and_rapid_hit()
     await case_review_file_identity()
@@ -6815,6 +6864,7 @@ async def main():
     await case_multipart_real_library()
     await case_auth_error_in_body()
     case_notify_on_yaml_key()
+    case_dry_run_touches_nothing_real()
     # 兜底：清掉遗留的测试临时目录（SQLite 句柄在 GC 后才释放，所以要重试几次）
     for _ in range(3):
         left = [d for d in glob.glob(os.path.join(tempfile.gettempdir(), "upilot-test-*")) if os.path.isdir(d)]

@@ -15,10 +15,17 @@ docker pull samir2013dzh/upilot-mini:sha-b5e5622
 
 ### 开发（不影响现有镜像）
 
-- 开始移植 Rust 版（`rust/`），第一阶段完成：配置、状态库、扫描、集数识别，目前只有 `scan-once`。镜像仍是 Python 版。
+- 开始移植 Rust 版（`rust/`），完成两个阶段：配置、状态库、扫描、集数识别；秒传、重试、限流和登录失效处理、`--dry-run`。还没有面板、洗版清理和普通上传，镜像仍是 Python 版。
+- 每周用最新版 p115 生成加密、签名和错误码数据让 Rust 版核对，不一致就开 issue。
 - 每周自动对比上游 p115：我们用到的函数有变化就开 issue 附上差异，由人确认，不自动改代码。
 
 ### 稳定性与安全
+
+- **修复 `--dry-run` 会删除真实文件**：开着 `delete_after_upload` 时，模拟的「秒传命中」会把本地源文件真的删掉，而文件并没有上传。同时它把模拟结果写进了真正的状态库，那些文件会被当成「已上传」而不再处理。现在自检只在状态库的临时副本上运行，不删文件、不发通知。以前用真实配置跑过自检的，可以这样列出被误标的文件（只读），再到面板里对它们点「重新排队」：
+
+  ```bash
+  docker compose exec upilot-mini python -c "import sqlite3; [print(*r) for r in sqlite3.connect('/config/state.db').execute(\"SELECT CASE source_deleted WHEN 1 THEN '本地文件已被删' ELSE '本地文件还在' END, path FROM files WHERE file_id LIKE 'stub%'\")]"
+  ```
 
 - 修复普通上传（`rapid_then_upload`）的初始化走错接口：原来会去调需要授权头的开放接口，现在与秒传用同一个账号接口。默认的「仅秒传」不受影响。
 - 普通上传传完后，要 115 确认入库才算成功；没确认会报错重试，不会再标「已上传」并删除本地文件。

@@ -45,6 +45,13 @@ fn has_sidecar(name: &str, names: &HashSet<&str>) -> bool {
         .any(|sfx| names.contains(format!("{name}{sfx}").as_str()))
 }
 
+/// 旁边还有下载器的控制文件，说明没写完，不能算 SHA1。
+pub fn still_writing(path: &str) -> bool {
+    SIDECAR_SUFFIXES
+        .iter()
+        .any(|sfx| fs::symlink_metadata(format!("{path}{sfx}")).is_ok())
+}
+
 fn join(dir: &str, name: &str) -> String {
     // 与 os.path.join 一致：监控目录写成 `/media/` 时不能多出一个斜杠，路径是库里的主键
     if dir.ends_with('/') {
@@ -54,7 +61,7 @@ fn join(dir: &str, name: &str) -> String {
     }
 }
 
-fn file_stat(path: String, md: &Metadata) -> FileStat {
+pub fn file_stat(path: String, md: &Metadata) -> FileStat {
     FileStat {
         path,
         size: md.size() as i64,
@@ -115,7 +122,7 @@ fn list(dir: &str, bad_names: &mut usize) -> Listing {
 /// - 同 path+size+mtime 已在库里：不重建记录
 /// - 新文件：入队，之后每轮计数 +1，达到 `stable_rounds` 才算写完
 /// - 文件被改写（size/mtime 变了）：当作新文件重建，旧的 SHA1 和断点作废
-pub fn scan_once(store: &mut Store, cfg: &ScanSettings) -> rusqlite::Result<usize> {
+pub fn scan_once(store: &Store, cfg: &ScanSettings) -> rusqlite::Result<usize> {
     if !Path::new(&cfg.source).is_dir() {
         warn!(target: LOG, "监控目录不存在：{}", cfg.source);
         return Ok(0);

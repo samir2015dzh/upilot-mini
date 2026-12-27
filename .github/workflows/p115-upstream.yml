@@ -1,7 +1,8 @@
 name: 检查 p115 上游变化
 
-# 每周对比一次锁定版和 PyPI 最新版，只看我们用到的函数（名单在 tools/p115_upstream.py）。
-# 有变化就开一个 issue 附上差异，由人决定要不要跟进；不会自动改代码，也不会自动发布。
+# 每周看一次 PyPI 上最新的 p115，有问题就开 issue，由人决定要不要跟进；不会自动改代码，也不会自动发布。
+#   源码：与锁定版对比，只看我们用到的函数（名单在 tools/p115_upstream.py）
+#   答案：用最新版生成加密、签名和错误码数据，让 Rust 版跑一遍，必须一致
 on:
   workflow_dispatch:
   schedule:
@@ -9,13 +10,15 @@ on:
 
 permissions:
   contents: read
-  issues: write
 
 concurrency: p115-upstream
 
 jobs:
-  check:
+  source:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -37,3 +40,60 @@ jobs:
           else
             gh issue create --title "p115 上游有变化，需要人工确认" --body-file report.md
           fi
+
+  # 这里会真正运行刚下载的最新版，所以不给写权限；开 issue 放在下面单独的任务里
+  answers:
+    runs-on: ubuntu-latest
+    outputs:
+      versions: ${{ steps.run.outputs.versions }}
+      failed: ${{ steps.run.outputs.failed }}
+      log: ${{ steps.run.outputs.log }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"      # p115client 0.0.9.8.6 起在 3.12 上无法导入
+      - run: cargo build --locked --examples
+        working-directory: rust
+      - name: 核对
+        id: run
+        working-directory: rust
+        run: |
+          pip install -q p115client p115oss p115cipher PyYAML
+          echo "versions=$(pip list --format=freeze | grep -E '^p115(client|oss|cipher)==' | sort | paste -sd' ')" >> "$GITHUB_OUTPUT"
+          if ! python -W ignore tests/parity_upload.py --protocol > log.txt 2>&1; then
+            echo "failed=true" >> "$GITHUB_OUTPUT"
+          fi
+          cat log.txt
+          end=$(openssl rand -hex 16)
+          { echo "log<<$end"; tail -c 20000 log.txt | iconv -c -f utf-8 -t utf-8; echo; echo "$end"; } >> "$GITHUB_OUTPUT"
+
+  alarm:
+    needs: answers
+    if: needs.answers.outputs.failed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: 开 issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSIONS: ${{ needs.answers.outputs.versions }}
+          LOG: ${{ needs.answers.outputs.log }}
+          RUN: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          mark="p115-answers: $VERSIONS"
+          gh issue list --state all --limit 500 --json body --jq '.[].body' > seen.txt
+          if grep -qF "$mark" seen.txt; then
+            echo "这个版本已经提醒过了"
+            exit
+          fi
+          {
+            echo "用最新版 p115（$VERSIONS）生成的数据，Rust 版跑出来不一样，或者最新版跑不起来。"
+            echo "请人工确认后再改 \`rust/src/cipher.rs\`、\`client.rs\` 或 \`error.rs\`。[运行记录]($RUN)"
+            printf '\n~~~~~~\n%s\n~~~~~~\n\n<!-- %s -->\n' "$LOG" "$mark"
+          } > body.md
+          gh issue create --title "Rust 版与最新版 p115 的结果不一致" --body-file body.md

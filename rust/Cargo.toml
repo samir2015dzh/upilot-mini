@@ -1,17 +1,28 @@
 [package]
 name = "upilot-mini"
-version = "0.3.0-alpha.1"
+version = "0.3.0-alpha.2"
 edition = "2024"
-rust-version = "1.88"
+rust-version = "1.89"
 publish = false
 description = "UPilot-mini 的 Rust 版（移植中，进度见 rust/README.md）"
 
 [dependencies]
+aes = "0.9.2"
+base64 = "0.23.1"
+cbc = "0.2.1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+crc32fast = "1.5.6"
 fancy-regex = "0.22"
+fastrand = "2.5.0"
 log = { version = "0.4", features = ["std"] }
-rusqlite = { version = "0.44", features = ["bundled"] }
+lz4_flex = "1.0.0"
+md-5 = "0.11.0"
+rusqlite = { version = "0.44", features = ["backup", "bundled"] }
 saphyr-parser = "0.5"
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
+sha1 = "0.11.0"
+signal-hook = "0.4.6"
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
 
 [dev-dependencies]
 tempfile = "3"
@@ -19,3 +30,5 @@ tempfile = "3"
 [profile.release]
 lto = "thin"
 strip = true
+# 出了没料到的错就整个退出、由容器重启，不留一个少了线程还装作正常的进程
+panic = "abort"

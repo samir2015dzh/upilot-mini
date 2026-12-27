@@ -14,6 +14,7 @@ import logging
 import os
 import signal
 import sys
+import tempfile
 import time
 
 import config as cfgmod
@@ -145,8 +146,10 @@ async def _drain_background(grace: float) -> tuple[int, int]:
     return len(done), len(late)
 
 
-async def run_service(cfg: dict, dry_run: bool, stop: asyncio.Event | None = None) -> int:
-    store = Store(cfg["state"]["db"])
+async def run_service(cfg: dict, dry_run: bool, stop: asyncio.Event | None = None,
+                      db: str | None = None) -> int:
+    """`db`：改用这个状态库，且不做每日备份（--dry-run 传真库的副本进来）。"""
+    store = Store(db or cfg["state"]["db"])
 
     state = {"dry_run": dry_run, "scan_rounds": 0}
 
@@ -160,7 +163,11 @@ async def run_service(cfg: dict, dry_run: bool, stop: asyncio.Event | None = Non
         cookie 一到（面板保存 / cookie_from 同步都会置 reload）下一轮就建起来。
         """
         if dry_run:
-            return Uploader(cfg, store, StubP115(cfg, store))
+            up = Uploader(cfg, store, StubP115(cfg, store))
+            # 命中是模拟的，文件并没有传上去：绝不能照 delete_after_upload 删掉，也不该发通知
+            up.delete_after = False
+            up.notifier.enabled = False
+            return up
         if not cfgmod.has_cookie(cfg):
             state["need_cookie"] = True
             logger.warning("还没有 115 cookie：先只扫描、不上传。在面板「设置 → 115 账号」粘贴 cookie，"
@@ -170,7 +177,7 @@ async def run_service(cfg: dict, dry_run: bool, stop: asyncio.Event | None = Non
         return Uploader(cfg, store, P115(cfg, store))
 
     if dry_run:
-        logger.warning("dry-run 模式：不联网、不消耗流量，只验证扫描/去重/SHA1/目录映射/状态机")
+        logger.warning("dry-run 模式：不联网、不消耗流量、不删文件，只验证扫描/去重/SHA1/目录映射/状态机")
     uploader = build_uploader()
 
     beat(state)
@@ -252,7 +259,7 @@ async def run_service(cfg: dict, dry_run: bool, stop: asyncio.Event | None = Non
                         uploader.spawn(one)
                     uploader.dispatch()
                 # 失败（磁盘满 / 权限）每小时最多重试一次，别每轮都拷
-                if time.monotonic() - last_backup_try >= 3600 and backup_due(cfg):
+                if db is None and time.monotonic() - last_backup_try >= 3600 and backup_due(cfg):
                     last_backup_try = time.monotonic()
                     try:
                         size = await asyncio.to_thread(store.backup, backup_path(cfg))
@@ -406,6 +413,16 @@ def do_login(cfg: dict) -> int:
     return 0
 
 
+def run_dry(cfg: dict) -> int:
+    """在状态库的副本上演练，退出时删掉。模拟的「已上传」写进真库，那些文件就永远不会再传了。"""
+    real = cfg["state"]["db"]
+    with tempfile.TemporaryDirectory(prefix="upilot-dry-run-") as d:
+        db = os.path.join(d, "state.db")
+        if os.path.exists(real):
+            Store(real).backup(db)
+        return asyncio.run(run_service(cfg, True, db=db))
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="UPilot-mini：秒传优先的 115 上传器")
     parser.add_argument("command", nargs="?", default="run", choices=["run", "login", "scan-once"])
@@ -431,7 +448,7 @@ def main() -> int:
         return 0
 
     try:
-        return asyncio.run(run_service(cfg, args.dry_run))
+        return run_dry(cfg) if args.dry_run else asyncio.run(run_service(cfg, False))
     except KeyboardInterrupt:
         return 0
 

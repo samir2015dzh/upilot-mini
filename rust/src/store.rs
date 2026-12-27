@@ -1,11 +1,17 @@
 //! SQLite 状态库。表结构与 Python 版的 `app/store.py` 完全相同（parity.py 会比对），
-//! 同一个 state.db 可以在两版之间来回换。目前只移植了扫描用到的部分。
+//! 同一个 state.db 可以在两版之间来回换。面板和洗版要用的查询还没移植。
 
 use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, Result, params, params_from_iter};
+use rusqlite::backup::Backup;
+use rusqlite::{Connection, OptionalExtension, Result, Row, ToSql, params, params_from_iter};
+
+use crate::value::str_repr;
 
 const SCHEMA: &str = include_str!("schema.sql");
 /// 依赖补列之后才存在的列的索引，必须在 `migrate` 之后建。
@@ -52,11 +58,47 @@ impl ScanBatch {
     }
 }
 
-pub struct Store {
-    db: Connection,
+/// 一条文件记录里上传流程要用的列。
+#[derive(Clone, Debug)]
+pub struct Record {
+    pub path: String,
+    pub size: i64,
+    pub mtime: f64,
+    pub ino: Option<String>,
+    pub sha1: Option<String>,
+    pub status: String,
+    pub stable_count: i64,
+    pub retry_count: i64,
+    pub first_failed_at: Option<f64>,
+    pub message: String,
 }
 
-fn now() -> f64 {
+impl Record {
+    const COLUMNS: &str = "path, size, mtime, ino, sha1, status, stable_count, retry_count, \
+                           first_failed_at, COALESCE(message, '')";
+
+    fn read(r: &Row) -> Result<Self> {
+        Ok(Self {
+            path: r.get(0)?,
+            size: r.get(1)?,
+            mtime: r.get(2)?,
+            ino: r.get(3)?,
+            sha1: r.get(4)?,
+            status: r.get(5)?,
+            stable_count: r.get(6)?,
+            retry_count: r.get(7)?,
+            first_failed_at: r.get(8)?,
+            message: r.get(9)?,
+        })
+    }
+}
+
+/// 扫描线程和上传线程共用一个连接，每次操作单独加锁。
+pub struct Store {
+    db: Mutex<Connection>,
+}
+
+pub fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0.0, |d| d.as_secs_f64())
@@ -73,6 +115,23 @@ fn files_columns() -> impl Iterator<Item = (&'static str, &'static str)> {
         .filter_map(|decl| Some((decl.split_whitespace().next()?, decl)))
 }
 
+/// 老库补列：按建表语句全量对齐，新增字段不用再单独登记。
+fn migrate(db: &Connection) -> Result<()> {
+    let have: HashSet<String> = db
+        .prepare("PRAGMA table_info(files)")?
+        .query_map([], |r| r.get("name"))?
+        .collect::<Result<_>>()?;
+    for (name, decl) in files_columns() {
+        // SQLite 不能给已有的表加「NOT NULL 且没有默认值」的列；这类列是最初建表就有的
+        let addable = !decl.contains("PRIMARY KEY")
+            && (!decl.contains("NOT NULL") || decl.contains("DEFAULT"));
+        if !have.contains(name) && addable {
+            db.execute_batch(&format!("ALTER TABLE files ADD COLUMN {decl}"))?;
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(path: &str) -> Result<Self> {
         if let Some(dir) = Path::new(path).parent() {
@@ -84,37 +143,22 @@ impl Store {
         db.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
         db.execute_batch(SCHEMA)?;
-        let store = Self { db };
-        store.migrate()?;
-        store.db.execute_batch(SCHEMA_POST)?;
-        Ok(store)
+        migrate(&db)?;
+        db.execute_batch(SCHEMA_POST)?;
+        Ok(Self { db: Mutex::new(db) })
     }
 
-    /// 老库补列：按建表语句全量对齐，新增字段不用再单独登记。
-    fn migrate(&self) -> Result<()> {
-        let have: HashSet<String> = self
-            .db
-            .prepare("PRAGMA table_info(files)")?
-            .query_map([], |r| r.get("name"))?
-            .collect::<Result<_>>()?;
-        for (name, decl) in files_columns() {
-            // SQLite 不能给已有的表加「NOT NULL 且没有默认值」的列；这类列是最初建表就有的
-            let addable = !decl.contains("PRIMARY KEY")
-                && (!decl.contains("NOT NULL") || decl.contains("DEFAULT"));
-            if !have.contains(name) && addable {
-                self.db
-                    .execute_batch(&format!("ALTER TABLE files ADD COLUMN {decl}"))?;
-            }
-        }
-        Ok(())
+    fn db(&self) -> MutexGuard<'_, Connection> {
+        self.db.lock().unwrap()
     }
 
     /// 批量查 path → 已有记录，只返回库里有的。
     pub fn scan_lookup(&self, paths: &[&str]) -> Result<HashMap<String, Known>> {
+        let db = self.db();
         let mut out = HashMap::with_capacity(paths.len());
         for batch in paths.chunks(LOOKUP_BATCH) {
             let marks = vec!["?"; batch.len()].join(",");
-            let mut stmt = self.db.prepare_cached(&format!(
+            let mut stmt = db.prepare_cached(&format!(
                 "SELECT path, size, mtime, status, stable_count, ino IS NOT NULL \
                  FROM files WHERE path IN ({marks})"
             ))?;
@@ -136,12 +180,13 @@ impl Store {
     }
 
     /// 一个事务写回一批扫描结果。
-    pub fn apply_scan(&mut self, batch: &ScanBatch) -> Result<()> {
+    pub fn apply_scan(&self, batch: &ScanBatch) -> Result<()> {
         if batch.is_empty() {
             return Ok(());
         }
         let now = now();
-        let tx = self.db.transaction()?;
+        let mut db = self.db();
+        let tx = db.transaction()?;
         {
             // 新文件或被改写的文件：整行重建，旧的 SHA1 和断点随之作废
             let mut insert = tx.prepare_cached(
@@ -171,10 +216,121 @@ impl Store {
 
     /// 各状态的文件数。
     pub fn counts(&self) -> Result<Vec<(String, i64)>> {
-        self.db
+        self.db()
             .prepare_cached("SELECT status, COUNT(*) FROM files GROUP BY status")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect()
+    }
+
+    /// 各状态的文件数，写成 `{'待重试': 3, '已上传': 5}`。
+    pub fn counts_text(&self) -> Result<String> {
+        let counts: Vec<_> = self
+            .counts()?
+            .iter()
+            .map(|(status, n)| format!("{}: {n}", str_repr(status)))
+            .collect();
+        Ok(format!("{{{}}}", counts.join(", ")))
+    }
+
+    pub fn get(&self, path: &str) -> Result<Option<Record>> {
+        self.db()
+            .prepare_cached(&format!(
+                "SELECT {} FROM files WHERE path=?",
+                Record::COLUMNS
+            ))?
+            .query_row([path], Record::read)
+            .optional()
+    }
+
+    /// 改一条记录的若干列，同时刷新 `updated_at`。记录不存在就什么也不做。
+    pub fn set(&self, path: &str, columns: &[(&str, &dyn ToSql)]) -> Result<()> {
+        let names: Vec<_> = columns.iter().map(|(k, _)| format!("{k}=?")).collect();
+        let now = now();
+        let mut args: Vec<&dyn ToSql> = columns.iter().map(|(_, v)| *v).collect();
+        args.extend([&now as &dyn ToSql, &path]);
+        self.db()
+            .prepare_cached(&format!(
+                "UPDATE files SET {}, updated_at=? WHERE path=?",
+                names.join(", ")
+            ))?
+            .execute(&args[..])?;
+        Ok(())
+    }
+
+    /// 某个状态的文件，先入队的在前。`due` 只要已经到了重试时间的。
+    pub fn by_status(&self, status: &str, limit: usize, due: bool) -> Result<Vec<String>> {
+        let due_before = if due { now() } else { f64::INFINITY };
+        self.db()
+            .prepare_cached(
+                "SELECT path FROM files WHERE status=? \
+                 AND (next_retry_at IS NULL OR next_retry_at<=?) \
+                 ORDER BY created_at ASC, rowid ASC LIMIT ?",
+            )?
+            .query_map(params![status, due_before, limit as i64], |r| r.get(0))?
+            .collect()
+    }
+
+    /// 同一份数据（设备:inode、大小、修改时间都相同）在别的路径下算好的 SHA1。
+    pub fn find_sha1(&self, ino: &str, rec: &Record) -> Result<Option<String>> {
+        self.db()
+            .prepare_cached(
+                "SELECT sha1 FROM files WHERE ino=? AND size=? AND abs(mtime-?)<=1e-6 \
+                 AND sha1 IS NOT NULL AND sha1<>'' AND path<>? LIMIT 1",
+            )?
+            .query_row(params![ino, rec.size, rec.mtime, rec.path], |r| r.get(0))
+            .optional()
+    }
+
+    // ---------- 云端目录 id 缓存 ----------
+
+    pub fn dir_id(&self, cloud_path: &str) -> Result<Option<i64>> {
+        let v: Option<String> = self
+            .db()
+            .prepare_cached("SELECT v FROM meta WHERE k=?")?
+            .query_row([format!("cid:{cloud_path}")], |r| r.get(0))
+            .optional()?;
+        Ok(v.and_then(|s| s.parse().ok()))
+    }
+
+    pub fn set_dir_id(&self, cloud_path: &str, id: i64) -> Result<()> {
+        self.db().execute(
+            "INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)",
+            params![format!("cid:{cloud_path}"), id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn forget_dir_id(&self, cloud_path: &str) -> Result<()> {
+        self.db()
+            .execute("DELETE FROM meta WHERE k=?", [format!("cid:{cloud_path}")])?;
+        Ok(())
+    }
+
+    /// 把整个库拷到 `dest`，返回字节数。先写临时文件再替换，中途失败不会弄坏上一份备份。
+    pub fn backup(&self, dest: &str) -> std::result::Result<u64, Box<dyn std::error::Error>> {
+        let tmp = format!("{dest}.{}.tmp", std::process::id());
+        let result = self.copy_to(&tmp).and_then(|size| {
+            fs::rename(&tmp, dest)?;
+            Ok(size)
+        });
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
+
+    fn copy_to(&self, path: &str) -> std::result::Result<u64, Box<dyn std::error::Error>> {
+        // 库里有文件名和云端路径，备份只让本人可读
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        let mut out = Connection::open(path)?;
+        Backup::new(&self.db(), &mut out)?.run_to_completion(1024, Duration::ZERO, None)?;
+        out.close().map_err(|(_, e)| e)?;
+        Ok(fs::metadata(path)?.len())
     }
 }
 
@@ -194,13 +350,14 @@ mod tests {
     #[test]
     fn click_during_scan_is_not_overwritten() {
         let dir = tempfile::tempdir().unwrap();
-        let mut s = Store::open(dir.path().join("a/state.db").to_str().unwrap()).unwrap();
+        let s = Store::open(dir.path().join("a/state.db").to_str().unwrap()).unwrap();
         let new = ScanBatch {
             new_files: vec![file("/x")],
             ..Default::default()
         };
         s.apply_scan(&new).unwrap();
-        s.db.execute("UPDATE files SET stable_count=999", [])
+        s.db()
+            .execute("UPDATE files SET stable_count=999", [])
             .unwrap();
         let bump = ScanBatch {
             bumps: vec![("/x".into(), 1)],
@@ -212,7 +369,7 @@ mod tests {
 
     #[test]
     fn lookup_spans_batches() {
-        let mut s = Store::open(":memory:").unwrap();
+        let s = Store::open(":memory:").unwrap();
         let paths: Vec<String> = (0..1203).map(|i| format!("/{i}")).collect();
         let batch = ScanBatch {
             new_files: paths.iter().map(|p| file(p)).collect(),
