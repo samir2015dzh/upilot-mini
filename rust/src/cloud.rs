@@ -1,0 +1,272 @@
+//! 云端操作：建目录、秒传。`P115` 是真实账号，`Simulated` 给 `--dry-run` 用。对应 `app/p115.py`。
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use log::{debug, info, warn};
+
+use crate::client::Client;
+use crate::config::UploadSettings;
+use crate::error::{Error, Result, check, rate_limited, to_int};
+use crate::store::Store;
+use crate::value::Value;
+
+const LOG: &str = "upilot.p115";
+
+pub struct Rapid {
+    pub hit: bool,
+    pub file_id: String,
+    /// 没命中的原因
+    pub reason: String,
+}
+
+pub trait Cloud: Send + Sync {
+    /// 目录的 id，不存在就建好。
+    fn ensure_dir(&self, dir: &str) -> Result<i64>;
+    /// 云端说目录不存在时清掉缓存，下次重新建。
+    fn forget_dir(&self, dir: &str);
+    fn rapid(&self, path: &str, size: i64, sha1: &str, dir_id: i64) -> Result<Rapid>;
+}
+
+pub fn base_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// 合并连续的 `/`，去掉 `.` 和 `..`。结果总是绝对路径。
+pub fn normalize_cloud_path(p: &str) -> String {
+    let p = p.replace('\\', "/");
+    let mut out: Vec<&str> = Vec::new();
+    for seg in p.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            seg => out.push(seg),
+        }
+    }
+    format!("/{}", out.join("/"))
+}
+
+/// 本地文件应该传到云端哪个目录。
+///
+/// 先按 `paths.map` 逐段匹配（区分大小写，最长的优先），没匹配上就是 `target_root` 加原来的目录结构。
+pub fn upload_target(file: &str, cfg: &UploadSettings) -> String {
+    let source = normalize_cloud_path(&cfg.source);
+    let full = normalize_cloud_path(file);
+    // 不在监控目录里的（换过监控目录的老记录）直接放到根下
+    let rel = full
+        .strip_prefix(source.trim_end_matches('/'))
+        .and_then(|r| r.strip_prefix('/'))
+        .filter(|r| !r.starts_with(".."))
+        .unwrap_or("");
+    let dirs: Vec<&str> = rel
+        .rsplit_once('/')
+        .map_or(Vec::new(), |(dir, _)| dir.split('/').collect());
+
+    let mut best: Option<(usize, &str)> = None;
+    for (from, to) in &cfg.map {
+        let to = to.trim();
+        let from: Vec<&str> = from.trim().split('/').filter(|s| !s.is_empty()).collect();
+        if !to.is_empty() && dirs.starts_with(&from) && best.is_none_or(|(n, _)| from.len() > n) {
+            best = Some((from.len(), to));
+        }
+    }
+    let (skip, root) = best.unwrap_or((0, &cfg.target_root));
+    normalize_cloud_path(&format!("{root}/{}", dirs[skip..].join("/")))
+}
+
+/// 从建目录的应答里取出目录 id。新建整条路径时 data 是列表（最后一段是目标目录），
+/// 目录已存在时 data 只有一项。
+fn dir_id(resp: &Value) -> Option<i64> {
+    let data = match resp.dig("data") {
+        Some(Value::List(l)) => l.last(),
+        other => other,
+    };
+    [data, Some(resp)]
+        .into_iter()
+        .flatten()
+        .flat_map(|v| ["id", "cid", "file_id"].map(|k| v.dig(k)))
+        .flatten()
+        .find_map(to_int)
+}
+
+pub struct P115 {
+    client: Client,
+    store: Arc<Store>,
+    min_interval: Duration,
+    retries: u32,
+    /// 上一次秒传请求的时间，用来保证两次之间至少隔 `min_interval`
+    last_init: Mutex<Option<Instant>>,
+    /// 目录 id 缓存。建目录时一直锁着，免得同一个目录同时建两次
+    dirs: Mutex<HashMap<String, i64>>,
+}
+
+impl P115 {
+    pub fn new(client: Client, store: Arc<Store>, cfg: &UploadSettings) -> Self {
+        Self {
+            client,
+            store,
+            min_interval: Duration::from_secs_f64(cfg.min_interval),
+            retries: cfg.transient_retries,
+            last_init: Mutex::new(None),
+            dirs: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn throttle(&self) {
+        let mut last = self.last_init.lock().unwrap();
+        if let Some(t) = *last {
+            thread::sleep(self.min_interval.saturating_sub(t.elapsed()));
+        }
+        *last = Some(Instant::now());
+    }
+
+    /// 短暂的错误原地等几秒再试；限流不在此列，连试只会让冷却更长。
+    fn with_retry<T>(&self, what: &str, f: impl Fn() -> Result<T>) -> Result<T> {
+        let mut attempt = 0;
+        loop {
+            self.throttle();
+            match f() {
+                Err(e) if attempt < self.retries && e.is_transient() && !e.is_rate_limited() => {
+                    let wait = 2.0 * f64::from(1 << attempt) + fastrand::f64() * 0.5;
+                    attempt += 1;
+                    warn!(target: LOG, "{what} 瞬态错误（第 {attempt} 次重试，等待 {wait:.1}s）：{e}");
+                    thread::sleep(Duration::from_secs_f64(wait));
+                }
+                r => return r,
+            }
+        }
+    }
+}
+
+fn read_range(path: &str, range: &str) -> std::io::Result<Vec<u8>> {
+    let spec = range.trim();
+    let spec = spec.strip_prefix("bytes=").unwrap_or(spec);
+    let bad = |_| std::io::Error::other("范围格式不对");
+    let (start, end) = spec.split_once('-').unwrap_or((spec, ""));
+    let start: u64 = if start.is_empty() {
+        0
+    } else {
+        start.parse().map_err(bad)?
+    };
+    let len = if end.is_empty() {
+        u64::MAX
+    } else {
+        (end.parse::<u64>().map_err(bad)? + 1).saturating_sub(start)
+    };
+    let mut f = File::open(path)?;
+    f.seek(SeekFrom::Start(start))?;
+    let mut out = Vec::new();
+    f.take(len).read_to_end(&mut out)?;
+    Ok(out)
+}
+
+impl Cloud for P115 {
+    fn ensure_dir(&self, dir: &str) -> Result<i64> {
+        let path = normalize_cloud_path(dir);
+        if path == "/" {
+            return Ok(0);
+        }
+        let mut dirs = self.dirs.lock().unwrap();
+        if let Some(id) = dirs.get(&path) {
+            return Ok(*id);
+        }
+        let id = match self.store.dir_id(&path)? {
+            Some(id) => id,
+            None => {
+                let resp = check(self.client.make_dirs(&path)?)?;
+                let id = dir_id(&resp).ok_or_else(|| {
+                    let head: String = resp.to_string().chars().take(200).collect();
+                    Error::Other(format!("fs_makedirs 无法解析 cid：{path} / {head}"))
+                })?;
+                self.store.set_dir_id(&path, id)?;
+                info!(target: LOG, "目录就绪 {path} (cid={id})");
+                id
+            }
+        };
+        dirs.insert(path, id);
+        Ok(id)
+    }
+
+    fn forget_dir(&self, dir: &str) {
+        let path = normalize_cloud_path(dir);
+        // 内存和库里两份都要清，只清一份会马上读回旧 id
+        self.dirs.lock().unwrap().remove(&path);
+        if let Err(e) = self.store.forget_dir_id(&path) {
+            warn!(target: LOG, "清不掉目录缓存 {path}：{e}");
+        }
+    }
+
+    fn rapid(&self, path: &str, size: i64, sha1: &str, dir_id: i64) -> Result<Rapid> {
+        let name = base_name(path);
+        let resp = self.with_retry(&format!("秒传初始化 {name}"), || {
+            self.client
+                .upload_init(name, size as u64, sha1, dir_id, |r| read_range(path, r))
+        })?;
+        if rate_limited(&resp) {
+            // 限流也可能写在 HTTP 200 的正文里，不能当成没命中
+            return Err(Error::Api { errno: 11, resp });
+        }
+        let text = |key: &str| match resp.dig(key) {
+            Some(v) if v.truthy() => Some(v.to_string()),
+            _ => None,
+        };
+        let status = resp.dig("status").map(Value::to_string).unwrap_or_default();
+        Ok(Rapid {
+            hit: status == "2",
+            file_id: ["data.file_id", "data.id", "data.pickcode", "pickcode"]
+                .into_iter()
+                .find_map(text)
+                .unwrap_or_default(),
+            reason: ["message", "error", "msg"]
+                .into_iter()
+                .find_map(text)
+                .unwrap_or_else(|| format!("status={status}")),
+        })
+    }
+}
+
+/// 不联网，假装前两次没命中、第三次命中，用来看扫描、目录映射和重试是否正常。
+#[derive(Default)]
+pub struct Simulated {
+    dirs: Mutex<HashMap<String, i64>>,
+    calls: Mutex<HashMap<String, u32>>,
+}
+
+const SIMULATED_MISSES: u32 = 2;
+
+impl Cloud for Simulated {
+    fn ensure_dir(&self, dir: &str) -> Result<i64> {
+        let mut dirs = self.dirs.lock().unwrap();
+        let next = 701 + dirs.len() as i64;
+        let path = normalize_cloud_path(dir);
+        Ok(*dirs.entry(path).or_insert_with_key(|path| {
+            info!(target: LOG, "[dry-run] fs_makedirs({path}) → cid={next}");
+            next
+        }))
+    }
+
+    fn forget_dir(&self, _: &str) {}
+
+    fn rapid(&self, path: &str, _: i64, _: &str, dir_id: i64) -> Result<Rapid> {
+        let mut calls = self.calls.lock().unwrap();
+        let n = calls.entry(path.into()).or_default();
+        *n += 1;
+        let (hit, name) = (*n > SIMULATED_MISSES, base_name(path));
+        if hit {
+            info!(target: LOG, "[dry-run] 秒传命中 {name}（pid={dir_id}，仅发过 {n} 次校验请求）");
+        } else {
+            debug!(target: LOG, "[dry-run] 秒传未命中 {name}（第 {n} 次，未上传任何数据）");
+        }
+        Ok(Rapid {
+            hit,
+            file_id: format!("stub{n}"),
+            reason: "dry-run 模拟未命中".into(),
+        })
+    }
+}

@@ -40,6 +40,7 @@ jobs:
       - run: cargo test --locked
       - name: 与 Python 版逐项比对
         run: |
-          pip install -q PyYAML -c ../constraints.txt
+          pip install -q -r ../requirements.txt -c ../constraints.txt
           cargo build --locked --bins --examples
           python tests/parity.py
+          python tests/parity_upload.py

@@ -8,6 +8,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use fancy_regex::Regex;
+
 use crate::value::{Map, Value};
 use crate::yaml;
 
@@ -195,6 +197,22 @@ impl Config {
             .unwrap_or(0.0)
     }
 
+    /// 整数类设置，小数部分舍去。
+    fn integer(&self, key: &str) -> i64 {
+        self.number(key) as i64
+    }
+
+    /// 开关类设置。带引号的 "false"、"no" 也算关：Python 版会当成开，而有的开关会删文件。
+    pub fn flag(&self, key: &str) -> bool {
+        match self.root.dig(key) {
+            Some(Value::Str(s)) => {
+                ["1", "true", "on", "yes"].contains(&s.trim().to_lowercase().as_str())
+            }
+            Some(v) => v.truthy(),
+            None => false,
+        }
+    }
+
     /// 列表类设置。面板和启动检查都允许写成一行「.mkv, .mp4」，这里一并拆开。
     fn list(&self, key: &str) -> Vec<String> {
         let items: Vec<String> = match self.root.dig(key) {
@@ -364,6 +382,7 @@ pub struct ScanSettings {
     pub exclude_dirs: Vec<String>,
     pub stable_rounds: i64,
     pub min_bytes: f64,
+    pub interval_seconds: u64,
 }
 
 impl ScanSettings {
@@ -386,8 +405,132 @@ impl ScanSettings {
                 .collect(),
             stable_rounds: cfg.number("scan.stable_rounds") as i64,
             min_bytes: cfg.number("scan.min_size_mb") * 1024.0 * 1024.0,
+            interval_seconds: cfg.integer("scan.interval_seconds").max(2) as u64,
         }
     }
+}
+
+/// 上传要用的设置。
+#[derive(Clone, Debug, Default)]
+pub struct UploadSettings {
+    pub source: String,
+    pub target_root: String,
+    /// 目录映射：(本地相对目录, 云端目录)
+    pub map: Vec<(String, String)>,
+    pub stable_rounds: i64,
+    pub concurrency: usize,
+    pub min_interval: f64,
+    pub transient_retries: u32,
+    pub delete_after: bool,
+    pub retry_interval: i64,
+    pub retry_max_count: i64,
+    pub long_interval: i64,
+    /// 等得越久问得越慢：(第一次没命中之后多少秒, 间隔秒数)，按时间升序
+    pub long_backoff: Vec<(f64, i64)>,
+}
+
+impl UploadSettings {
+    pub fn new(cfg: &Config) -> Self {
+        let items = |key| match cfg.root.dig(key) {
+            Some(Value::List(l)) => l.as_slice(),
+            _ => &[],
+        };
+        let field = |item: &Value, key| match item.dig(key) {
+            Some(v) if v.truthy() => v.to_string(),
+            _ => String::new(),
+        };
+        // 两种写法：{after_hours: 24, interval_seconds: 3600} 或 [24, 3600]；写错的条目跳过
+        let step = |item: &Value| {
+            let (hours, secs) = match item {
+                Value::List(l) => (l.first()?, l.get(1)?),
+                other => (other.dig("after_hours")?, other.dig("interval_seconds")?),
+            };
+            let (hours, secs) = (hours.to_f64()?, secs.to_f64()? as i64);
+            (hours >= 0.0 && secs > 0).then_some((hours * 3600.0, secs))
+        };
+        let mut long_backoff: Vec<_> = items("retry.long_backoff")
+            .iter()
+            .filter_map(step)
+            .collect();
+        long_backoff.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        Self {
+            source: cfg.text("paths.source"),
+            target_root: cfg.text("paths.target_root"),
+            map: items("paths.map")
+                .iter()
+                .map(|i| (field(i, "from"), field(i, "to")))
+                .collect(),
+            stable_rounds: cfg.integer("scan.stable_rounds"),
+            concurrency: cfg.integer("upload.concurrency").clamp(1, 64) as usize,
+            min_interval: cfg.number("upload.init_min_interval").max(0.0),
+            transient_retries: cfg.integer("upload.transient_retries").clamp(0, 10) as u32,
+            delete_after: cfg.flag("upload.delete_after_upload"),
+            retry_interval: cfg.integer("retry.interval_seconds"),
+            retry_max_count: cfg.integer("retry.max_count"),
+            long_interval: match cfg.integer("retry.long_interval_seconds") {
+                0 => 900,
+                n => n,
+            },
+            long_backoff,
+        }
+    }
+
+    /// 短间隔的次数用完之后，隔多久再问一次。只会比 `long_interval` 更慢。
+    pub fn long_wait(&self, age: f64) -> i64 {
+        self.long_backoff
+            .iter()
+            .filter(|(after, _)| age >= *after)
+            .map(|(_, secs)| *secs)
+            .fold(self.long_interval, i64::max)
+    }
+}
+
+/// 从别的程序的配置文件里找出 115 cookie（如 symedia 的 config.yaml）。找不到返回 None。
+pub fn find_cookie(text: &str) -> Option<String> {
+    let data = yaml::parse(text)
+        .ok()
+        .or_else(|| Some(serde_json::from_str::<serde_json::Value>(text).ok()?.into()));
+    data.and_then(|d| cookie_text(&d).or_else(|| cookie_fields(&d)))
+        .or_else(|| {
+            // 文件语法怪、解析不了时，直接在文本里找
+            static RE: LazyLock<Regex> = LazyLock::new(|| {
+                Regex::new(r#"UID=[^\s"']{2,}?(?:;\s*(?:CID|KID|SEID)=[^"']+)+"#).unwrap()
+            });
+            let m = RE.find(text).ok()??;
+            Some(m.as_str().trim().to_string())
+        })
+}
+
+fn children(v: &Value) -> Vec<&Value> {
+    match v {
+        Value::Map(m) => m.0.iter().map(|(_, v)| v).collect(),
+        Value::List(l) => l.iter().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// 一整串写在一起的 cookie
+fn cookie_text(v: &Value) -> Option<String> {
+    match v {
+        Value::Str(s) if s.contains("UID=") && (s.contains("CID=") || s.contains("SEID=")) => {
+            Some(s.trim().into())
+        }
+        _ => children(v).into_iter().find_map(cookie_text),
+    }
+}
+
+/// 分成 UID / CID / SEID / KID 几项写的 cookie
+fn cookie_fields(v: &Value) -> Option<String> {
+    if let Value::Map(m) = v
+        && ((m.contains("UID") && m.contains("CID")) || m.contains("SEID"))
+    {
+        let parts: Vec<_> = ["UID", "CID", "SEID", "KID"]
+            .iter()
+            .filter_map(|k| Some(format!("{k}={}", m.get(k)?)))
+            .collect();
+        return Some(parts.join("; "));
+    }
+    children(v).into_iter().find_map(cookie_fields)
 }
 
 #[cfg(test)]
