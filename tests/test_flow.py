@@ -4539,19 +4539,6 @@ async def case_health_heartbeat():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def case_dockerfile_precompile():
-    """[63] 镜像构建时预编译 app 目录；依赖的 .pyc 保留（不加 --no-compile，否则启动慢 0.45 秒）。"""
-    root = os.path.dirname(APP)
-    df = open(os.path.join(root, "Dockerfile"), encoding="utf-8").read()
-    lines = [ln.strip() for ln in df.splitlines() if ln.strip() and not ln.strip().startswith("#")]
-    copy_i = next(i for i, ln in enumerate(lines) if ln.startswith("COPY app/"))
-    comp = [i for i, ln in enumerate(lines) if "compileall" in ln and "/app/app" in ln]
-    assert comp and comp[0] > copy_i, "compileall 必须在 COPY app/ 之后"
-    assert "--no-compile" not in df, "依赖的 .pyc 要保留"
-    assert any(ln.startswith("HEALTHCHECK") for ln in lines) and "healthcheck.py" in df
-    PASS.append("[63] Dockerfile 在 COPY app/ 之后 compileall 预编译 app，依赖 .pyc 保留")
-
-
 def case_stats_covering_index():
     """[64] 概览统计的聚合查询走覆盖索引（不回表）；老库打开自动补上。"""
     import sqlite3
@@ -6843,7 +6830,6 @@ async def main():
     await case_miss_logs_summarized()
     await case_gzip_and_hidden_pause()
     await case_health_heartbeat()
-    case_dockerfile_precompile()
     case_stats_covering_index()
     await case_sha1_reuse_same_inode()
     await case_partsize_oss_limit()

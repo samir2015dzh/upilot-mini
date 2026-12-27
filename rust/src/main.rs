@@ -21,9 +21,7 @@ const USAGE: &str = "\
   upilot-mini [run] --dry-run  离线自检：不联网，模拟 115，也不改动真实的状态库和文件
   upilot-mini login            扫码登录，把 cookie 写进配置文件
   upilot-mini scan-once        只扫一遍目录后退出
-  upilot-mini healthcheck      检查正在运行的服务是否正常，给容器用
-
-Rust 版还在移植中：洗版清理只演练不删除。";
+  upilot-mini healthcheck      检查正在运行的服务是否正常，给容器用";
 
 /// (退出码, 说明)。配置问题是 2，与 Python 版相同。
 type Failure = (u8, String);

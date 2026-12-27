@@ -1,32 +1,50 @@
-FROM python:3.12-slim
+# 面板页面和默认配置编译进了程序，所以构建时要用到 app/static 和 config。
 
-# MALLOC_ARENA_MAX=2：glibc 默认每个线程最多建 8×CPU 个内存 arena，Web 线程 + 哈希/扫描线程
-# 一多，空闲内存还回不去、RSS 慢慢涨。限成 2 个对这种 I/O 密集的小服务没有性能影响。
-ENV PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 \
-    PIP_NO_CACHE_DIR=1 \
-    TZ=Asia/Shanghai \
-    MALLOC_ARENA_MAX=2
+# 编译一律在本机架构上做，arm64 用交叉编译器：在模拟器里编译要慢十几倍
+FROM --platform=$BUILDPLATFORM rust:1.100-slim-trixie AS build
+ARG TARGETARCH
+WORKDIR /src
+RUN set -e; \
+    case "$TARGETARCH" in \
+      amd64) t=x86_64 deb=x86-64 ;; \
+      arm64) t=aarch64 deb=aarch64 ;; \
+      *) echo "不支持的架构：$TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    target=$t-unknown-linux-gnu; gcc=$t-linux-gnu-gcc; \
+    if ! command -v $gcc >/dev/null; then \
+      apt-get update; \
+      apt-get install -y --no-install-recommends gcc-$deb-linux-gnu libc6-dev-$TARGETARCH-cross; \
+      rm -rf /var/lib/apt/lists/*; \
+    fi; \
+    rustup target add $target; \
+    name=$(echo $target | tr a-z- A-Z_); \
+    printf 'export CARGO_BUILD_TARGET=%s CARGO_TARGET_%s_LINKER=%s CC_%s=%s\n' \
+      $target $name $gcc $(echo $target | tr - _) $gcc > /env
+COPY rust/ rust/
+COPY app/static/ app/static/
+COPY config/config.example.yaml config/config.example.yaml
+RUN . /env && cd rust && cargo build --release --locked --bin upilot-mini \
+    && mkdir -p /out/doc && cp target/$CARGO_BUILD_TARGET/release/upilot-mini /out/
+# 用到的开源库要求随程序附上它们的许可证
+RUN . /env && cd rust && cargo tree --locked -e normal --target $CARGO_BUILD_TARGET --prefix none -f '{p}|{l}' \
+      | sed 's/ (.*)|/|/; s/ (\*)$//' | grep -v '^upilot-mini' | sort -u > /tmp/list \
+    && while IFS='|' read -r name license; do \
+         dir=$(ls -d "$CARGO_HOME"/registry/src/*/"$(echo "$name" | sed 's/ v/-/')"); \
+         printf '\n======== %s（%s）\n' "$name" "$license"; \
+         find "$dir" -maxdepth 1 -type f \( -iname 'licen*' -o -iname 'copying*' -o -iname 'notice*' -o -iname 'copyright*' \) \
+           -exec cat {} +; \
+       done < /tmp/list > /out/doc/THIRD-PARTY.txt \
+    && test "$(grep -c '^======== ' /out/doc/THIRD-PARTY.txt)" = "$(wc -l < /tmp/list)"
+COPY LICENSE /out/doc/LICENSE
 
-WORKDIR /app
-
-COPY requirements.txt constraints.txt /app/
-RUN pip install --no-cache-dir -r /app/requirements.txt -c /app/constraints.txt
-
-COPY app/ /app/app/
-# 预编译 app 自己的模块：PYTHONDONTWRITEBYTECODE=1 让运行时不写 .pyc，原来每次启动都要
-# 重新编译 app/*.py。依赖的 .pyc 由 pip 安装时生成、保持不动（去掉它们启动要多 0.45 秒）。
-RUN python -m compileall -q /app/app
-COPY config/config.example.yaml /app/config/config.example.yaml
-
-# 非 root 运行；/config 与 /media 由 compose 挂载
-RUN useradd -m -u 1000 appuser && mkdir -p /config /media/source && chown -R appuser:appuser /app /config /media
+FROM debian:trixie-slim
+ENV TZ=Asia/Shanghai MALLOC_ARENA_MAX=2
+COPY --from=build /out/upilot-mini /usr/local/bin/upilot-mini
+COPY --from=build /out/doc/ /usr/share/doc/upilot-mini/
+# 用户和目录与 0.2 的 Python 版相同，升级不用改挂载
+RUN useradd -m -u 1000 appuser && mkdir -p /config /media/source && chown -R appuser:appuser /config /media
 USER appuser
-
 VOLUME ["/config", "/media"]
 EXPOSE 9844
-
-HEALTHCHECK --interval=60s --timeout=10s --start-period=20s --retries=3 \
-    CMD ["python", "/app/app/healthcheck.py"]
-
-ENTRYPOINT ["python", "-u", "/app/app/main.py"]
+HEALTHCHECK --interval=60s --timeout=10s --start-period=20s --retries=3 CMD ["upilot-mini", "healthcheck"]
+ENTRYPOINT ["upilot-mini"]

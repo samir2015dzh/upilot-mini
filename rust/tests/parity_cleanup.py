@@ -1,9 +1,9 @@
-"""洗版的比对：Python 版真的会删哪些云端文件，Rust 版列出来的必须一模一样。约 20 秒。
+"""洗版的比对：Python 版会删哪些云端文件，Rust 版必须删一模一样的。约 20 秒。
 
     cd rust && cargo build --examples && python tests/parity_cleanup.py
 
-Python 这边跑的是真实代码的**真删模式**，删除请求在本机截下来只做记录，不联网。
-Rust 版目前只演练，比的是它「本该清掉」的名单、保留的那份、依据，以及不动手时的说明。
+两版跑的都是**真删模式**，删除请求在本机截下来只做记录，不联网。
+比的是删掉的文件 id、保留的那份、依据，以及不动手时的说明。
 需要 requirements.txt 里的全部依赖。
 """
 from __future__ import annotations
@@ -119,7 +119,7 @@ def after_upload(case: dict) -> str:
                                                  local_lookup=lookup))
     names = {w["fid"]: w["n"] for w in case["rows"]}
     assert [names[f] for f in cloud.gone] == r["deleted"]
-    return show(r["kept"], r["deleted"], r["basis"]) if r["deleted"] else r["note"]
+    return show(r["kept"], [f"{names[f]}#{f}" for f in cloud.gone], r["basis"]) if r["deleted"] else r["note"]
 
 
 def sweep(case: dict) -> tuple[str, list]:
@@ -129,12 +129,12 @@ def sweep(case: dict) -> tuple[str, list]:
     r = asyncio.run(up.sweep_cloud_episode_duplicates(full=case["since"] is None, since=case["since"]))
     out = take_replacements(st.db)
     st.db.close()
-    return str(r["dirs"]), out
+    return f"{r['dirs']} {','.join(up.mgr.gone)}", out
 
 
 def take_replacements(db) -> list:
     """取走洗版记录。"""
-    rows = [tuple(r) for r in db.execute("SELECT dir, kept, removed, basis FROM replacements ORDER BY id")]
+    rows = [tuple(r) for r in db.execute("SELECT dir, kept, removed, basis, dry FROM replacements ORDER BY id")]
     db.execute("DELETE FROM replacements")
     db.commit()
     return rows
@@ -184,7 +184,6 @@ def check_sweep(run: Run, n: int, tmp: Path) -> None:
     got = []
     for c, d in zip(cases, dirs, strict=True):
         con = sqlite3.connect(c["db"])
-        assert all(x for (x,) in con.execute("SELECT dry FROM replacements")), "Rust 版应当全是演练"
         got.append((d, take_replacements(con)))
         con.close()
     count = sum(len(w[1]) for w in want)

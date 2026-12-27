@@ -3,7 +3,7 @@
 
 p115:
   # 115 账号 cookie，形如 "UID=...; CID=...; SEID=...; KID=..."
-  # 留空则可用环境变量 P115_COOKIE 覆盖，或进容器跑：python /app/app/main.py login
+  # 留空则可用环境变量 P115_COOKIE 覆盖，或进容器跑：upilot-mini login
   cookie: ""
   # 115 客户端身份：所有 115 请求（目录/秒传/上传）都用它。挑一个自己平时不用的端即可。
   # 可选值（面板里是中文下拉）：

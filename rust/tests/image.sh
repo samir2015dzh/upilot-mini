@@ -10,7 +10,7 @@ fail() { echo "✗ $1"; docker logs $name 2>&1 | tail -30; exit 1; }
 
 mkdir "$tmp/剧" && printf content > "$tmp/剧/a.mkv"
 chmod -R a+rX "$tmp"
-# 媒体目录只读挂载，与试跑的 compose 一致；/config 用镜像自带的空目录
+# 媒体目录只读挂载；/config 用镜像自带的空目录
 docker run -d --name $name --platform "$platform" --network none -v "$tmp:/media/source:ro" "$image" >/dev/null
 
 for _ in $(seq 60); do

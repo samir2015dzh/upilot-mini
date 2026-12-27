@@ -542,8 +542,10 @@ pub struct UploadSettings {
     pub min_interval: f64,
     pub transient_retries: u32,
     pub delete_after: bool,
-    /// 洗版：同一集只留最新的（目前只演练）
+    /// 洗版：同一集只留最新的，旧版移进 115 回收站
     pub cleanup: bool,
+    /// 洗版只记录，不删除
+    pub cleanup_dry: bool,
     /// 一次要清的旧版超过这么多就不动手，0 以下是不限
     pub cleanup_max: i64,
     pub title_match: TitleMatch,
@@ -603,6 +605,7 @@ impl UploadSettings {
             transient_retries: cfg.integer("upload.transient_retries").clamp(0, 10) as u32,
             delete_after: cfg.flag("upload.delete_after_upload"),
             cleanup: cfg.flag("upload.cleanup_previous_versions"),
+            cleanup_dry: cfg.flag("upload.cleanup_dry_run"),
             cleanup_max: match cfg.integer("upload.cleanup_max_delete") {
                 0 => 3,
                 n => n,

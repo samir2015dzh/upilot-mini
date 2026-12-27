@@ -94,9 +94,6 @@ pub fn run(
         warn!(target: LOG, "dry-run 模式：不联网、不消耗流量、不删文件，只验证扫描/去重/SHA1/目录映射/状态机");
     }
     let mut upload = upload_settings(&cfg);
-    if !dry_run && upload.cleanup && !cfg.flag("upload.cleanup_dry_run") {
-        warn!(target: LOG, "Rust 版的洗版清理目前只演练：会记下本该清掉哪些旧版，不会真的删除云端文件");
-    }
 
     let backup_path = format!("{}.bak", cfg.text("state.db"));
     let uploader = Uploader::start(upload.clone(), store.clone());

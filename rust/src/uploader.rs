@@ -83,6 +83,9 @@ pub struct Uploader {
     pub(crate) store: Arc<Store>,
     shared: Mutex<Shared>,
     wake: Condvar,
+    /// 洗版移进回收站的文件 id。从列目录到删完一直锁着：上传后的清理和巡检各看各的列表，
+    /// 判断又不一样时，会把同一集的两份都删掉
+    pub(crate) trashed: Mutex<HashSet<String>>,
 }
 
 /// 把等待秒数说成人话。
@@ -125,6 +128,7 @@ impl Uploader {
             store,
             shared: Mutex::default(),
             wake: Condvar::new(),
+            trashed: Mutex::default(),
         });
         up.configure(cfg);
         up
@@ -928,6 +932,9 @@ mod tests {
                 .push(base_name(&rec.path).into());
             (self.upload)(rec).map(|()| "u".into())
         }
+        fn trash(&self, _: &str) -> Result<()> {
+            unreachable!()
+        }
     }
 
     fn answer(hit: bool) -> Result<Rapid> {
@@ -1146,6 +1153,9 @@ mod tests {
                 unreachable!()
             }
             fn upload(&self, _: &Record, _: &str, _: i64) -> Result<String> {
+                unreachable!()
+            }
+            fn trash(&self, _: &str) -> Result<()> {
                 unreachable!()
             }
         }

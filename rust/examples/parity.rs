@@ -1,8 +1,8 @@
 //! 给 `tests/parity.py` 用的小工具：从标准输入读样本，把 Rust 版的结果按行打出来。
 
 use std::io::{BufWriter, Read, Write, stdin, stdout};
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 
 use upilot_mini::cipher::{UploadInit, decrypt, hex};
 use upilot_mini::cleanup::{Entry, LocalTimes, Plan, after_upload, duplicates};
@@ -32,7 +32,11 @@ fn list<'a>(v: &'a Value, key: &str) -> &'a [Value] {
 
 fn show(r: Result<Plan, String>) -> String {
     match r {
-        Ok(p) => format!("{} ← {} | {}", p.kept, p.removed.join(" + "), p.basis),
+        Ok(p) => {
+            let id = |e: &Entry| format!("{}#{}", e.name, e.fid.as_deref().unwrap_or_default());
+            let removed: Vec<_> = p.removed.iter().map(id).collect();
+            format!("{} ← {} | {}", p.kept, removed.join(" + "), p.basis)
+        }
         Err(note) => note,
     }
 }
@@ -75,7 +79,7 @@ fn cleanup_case(cmd: &str, v: &Value) -> String {
 }
 
 /// 用 JSON 描述的云端目录树，列不出来的目录是 null。
-struct Tree(Value, Arc<Store>);
+struct Tree(Value, Arc<Store>, Mutex<Vec<String>>);
 
 impl Cloud for Tree {
     fn ensure_dir(&self, dir: &str) -> error::Result<i64> {
@@ -97,9 +101,13 @@ impl Cloud for Tree {
     fn upload(&self, _: &Record, _: &str, _: i64) -> error::Result<String> {
         panic!("巡检不能上传")
     }
+    fn trash(&self, id: &str) -> error::Result<()> {
+        self.2.lock().unwrap().push(id.into());
+        Ok(())
+    }
 }
 
-/// 在 `db` 上做一次巡检，结果写进 `replacements` 表。返回扫了多少个目录。
+/// 在 `db` 上做一次巡检，结果写进 `replacements` 表。返回扫了多少个目录和删掉的文件 id。
 fn sweep_case(v: &Value) -> String {
     let text = |k: &str| v.dig(k).map(Value::to_string).unwrap_or_default();
     let store = Arc::new(Store::open(&text("db")).unwrap());
@@ -110,10 +118,15 @@ fn sweep_case(v: &Value) -> String {
         title_match: TitleMatch::parse(&text("mode")),
         ..Default::default()
     };
-    let cloud = Tree(v.dig("tree").unwrap().clone(), store.clone());
+    let cloud = Tree(
+        v.dig("tree").unwrap().clone(),
+        store.clone(),
+        Mutex::default(),
+    );
     let since = v.dig("since").and_then(Value::to_f64);
     let up = Uploader::start(cfg, store);
-    up.sweep(&cloud, since).unwrap().to_string()
+    let dirs = up.sweep(&cloud, since).unwrap();
+    format!("{dirs} {}", cloud.2.lock().unwrap().join(","))
 }
 
 /// 上传流程用到的几个纯函数，一行一个 JSON 样本。
