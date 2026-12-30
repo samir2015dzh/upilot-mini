@@ -1,9 +1,8 @@
 *
 !LICENSE
-!app/static
+!Cargo.toml
+!Cargo.lock
+!src
+!data
+!static
 !config/config.example.yaml
-!rust/Cargo.toml
-!rust/Cargo.lock
-!rust/src
-!rust/data
-!rust/examples
