@@ -1,0 +1,177 @@
+# 全部设置的默认值，和设置页上的分组、字段。编译进程序，用户的配置盖在默认值上面。
+
+defaults:
+  p115:
+    cookie: ""
+    app: "115ipad"
+    cookie_from: ""
+  paths:
+    source: "/media/source"
+    target_root: "/UPILOT-mini"
+    map: []
+  scan:
+    interval_seconds: 30
+    stable_rounds: 2
+    min_size_mb: 0
+    include_suffixes: [".mkv", ".mp4", ".ts", ".m2ts", ".mts", ".avi", ".mov", ".wmv", ".flv", ".rmvb", ".iso", ".vob", ".mpg", ".mpeg", ".divx", ".webm"]
+    exclude_dirs: []
+    ignore_suffixes: [".!qb", ".part", ".tmp", ".downloading", ".crdownload", ".aria2"]
+  upload:
+    mode: "rapid_only"
+    small_file_mb: 10
+    partsize_mb: 10
+    concurrency: 2
+    init_min_interval: 0.5
+    transient_retries: 2
+    conflict_strategy: "overwrite"
+    delete_after_upload: false
+    cleanup_previous_versions: true
+    cleanup_dry_run: false
+    cleanup_title_match: "auto"
+    cleanup_max_delete: 3
+    oss_endpoint: "https://oss-cn-shenzhen.aliyuncs.com"
+    max_file_gb: 115
+  retry:
+    interval_seconds: 60
+    max_count: 5
+    max_hours: 12
+    long_interval_seconds: 900
+    long_backoff: [{after_hours: 24, interval_seconds: 3600}, {after_hours: 168, interval_seconds: 21600}]
+  notify:
+    enabled: false
+    url: ""
+    query: ""
+    path_prefix: "/CloudNAS/CloudDrive/115open"
+    auth: ""
+    on: "rapid_hit"
+    timeout: 20
+    retries: 2
+  state:
+    db: "/config/state.db"
+  http:
+    enabled: true
+    host: "0.0.0.0"
+    port: 9844
+    public_url: ""
+    health_stall_seconds: 600
+    auth:
+      enabled: false
+      mode: "basic"
+      username: "admin"
+      password: ""
+      session_hours: 72
+      trust_forwarded_ip: false
+  log_level: "INFO"
+
+# 启动检查和保存设置都按 type、min、max、options 来；restart 是改了要重启才生效
+groups:
+  - title: 目录
+    fields:
+      - {key: "paths.source", label: "监控目录", type: "text", placeholder: "/media/source",
+         hint: "容器内的挂载路径，需与 compose 中卷映射的容器端保持一致"}
+      - {key: "paths.target_root", label: "115 默认目录", type: "text", placeholder: "/UPILOT-mini",
+         hint: "未命中映射规则的文件按原目录结构存放于此，缺失的目录会自动创建"}
+      - {key: "paths.map", label: "目录映射", type: "map", rows: 7,
+         hint: "每行一条：本地子目录 => 115 目录。其下结构原样保留，多条命中时取最具体的一条"}
+  - title: 115 账号
+    fields:
+      - {key: "p115.cookie", label: "Cookie", type: "secret",
+         hint: "从浏览器或其他工具复制后粘贴，保存即生效"}
+      - {key: "p115.cookie_from", label: "Cookie 同步来源", type: "text", placeholder: "/symedia-config/config.yaml",
+         hint: "可选。指向其他程序的配置文件，对方更新 Cookie 后自动同步"}
+      - {key: "p115.app", label: "登录终端", type: "select",
+         options: {115ipad: "115(iPad端·旧版)", ipad: "115(iPad端)", 115android: "115(Android端·旧版)", 115ios: "115(iOS端·旧版)", tv: "115网盘(Android电视端)", apple_tv: "115网盘(Apple电视端)", wechatmini: "115生活(微信小程序)", alipaymini: "115生活(支付宝小程序)", harmony: "115(鸿蒙端)", web: "网页版", windows: "Windows 电脑端", mac: "macOS 电脑端", linux: "Linux 电脑端"},
+         hint: "建议选择日常不用的终端，避免与其他设备的登录互相顶替"}
+  - title: 扫描
+    fields:
+      - {key: "scan.interval_seconds", label: "扫描间隔", type: "int", unit: "秒", min: 2, max: 86400,
+         hint: "默认 30 秒，间隔越短发现新文件越快"}
+      - {key: "scan.stable_rounds", label: "稳定判定", type: "int", unit: "次", min: 1, max: 20,
+         hint: "文件大小连续多次不变才开始处理，避免处理下载中的文件。默认 2"}
+      - {key: "scan.min_size_mb", label: "最小文件", type: "float", unit: "MB", min: 0,
+         hint: "小于该大小的文件将被忽略，0 表示不限"}
+      - {key: "scan.include_suffixes", label: "包含的扩展名", type: "list", placeholder: ".mkv, .mp4",
+         hint: "逗号分隔，留空表示全部类型"}
+      - {key: "scan.exclude_dirs", label: "排除的目录", type: "list", placeholder: "Sample, @eaDir",
+         hint: "按目录名匹配，命中的目录整个跳过"}
+      - {key: "scan.ignore_suffixes", label: "临时文件扩展名", type: "list",
+         hint: "下载器的未完成文件，扫描时忽略，通常无需修改"}
+  - title: 上传
+    fields:
+      - {key: "upload.mode", label: "上传模式", type: "select",
+         options: {rapid_only: "仅秒传（不消耗上行流量）", rapid_then_upload: "秒传优先，超时后普通上传"},
+         hint: "「仅秒传」只发校验请求，不产生上行流量；未命中时定期重新校验"}
+      - {key: "upload.concurrency", label: "并发数", type: "int", min: 1, max: 8,
+         hint: "默认 2，带宽紧张时可调为 1"}
+      - {key: "upload.small_file_mb", label: "小文件直传阈值", type: "float", unit: "MB", min: 0,
+         hint: "低于该大小直接上传、不等秒传；仅「秒传优先」模式有效"}
+      - {key: "upload.conflict_strategy", label: "同名文件", type: "select",
+         options: {overwrite: "覆盖旧文件", rename: "保留两者，新文件重命名", skip: "保留旧文件，跳过新文件"},
+         hint: "暂未生效：遇到同名文件时 115 会自动重命名"}
+      - {key: "upload.delete_after_upload", label: "完成后删除本地文件", type: "bool", danger_note: "删除后无法恢复，请确认下载器已不再需要该文件",
+         hint: "释放监控目录空间；只删文件，保留目录结构"}
+      - {key: "upload.cleanup_previous_versions", label: "洗版时仅保留最新版本", type: "bool", danger_note: "会删除 115 上的旧文件（移入回收站，可恢复）",
+         hint: "同一集重新下载后，旧版本移入 115 回收站。文件名或格式不同也视为同一集"}
+      - {key: "upload.cleanup_dry_run", label: "洗版演练模式", type: "bool",
+         hint: "只在日志中记录将删除的文件，不实际删除，适合先观察一段时间"}
+      - {key: "upload.cleanup_title_match", label: "同剧判定方式", type: "select", advanced: true,
+         options: {auto: "季集号相同且剧名相近（默认）", ignore: "仅比对季集号", same: "剧名须完全一致"},
+         hint: "新旧版本剧名差异较大（如中英文名）时可选「仅比对季集号」，前提是每个目录只放一部剧"}
+      - {key: "upload.cleanup_max_delete", label: "单次洗版删除上限", type: "int", unit: "个", min: 1, max: 50, advanced: true,
+         hint: "待删旧版本超过该数量时整体跳过，防止误删。默认 3"}
+      - {key: "upload.partsize_mb", label: "分块大小", type: "int", unit: "MB", min: 1, max: 512, advanced: true,
+         hint: "普通上传时的分块大小，通常无需修改"}
+      - {key: "upload.init_min_interval", label: "请求最小间隔", type: "float", unit: "秒", min: 0, advanced: true,
+         hint: "降低请求频率以免触发 115 限流，通常无需修改"}
+      - {key: "upload.transient_retries", label: "网络错误重试", type: "int", unit: "次", min: 0, max: 10, advanced: true}
+  - title: 秒传重试
+    fields:
+      - {key: "retry.interval_seconds", label: "初始间隔", type: "int", unit: "秒", min: 1, max: 86400,
+         hint: "每次重试仅发送校验请求，不传输文件数据"}
+      - {key: "retry.max_count", label: "初始阶段次数", type: "int", unit: "次", min: 0, max: 100,
+         hint: "达到次数后转入下方的长间隔"}
+      - {key: "retry.long_interval_seconds", label: "长间隔", type: "int", unit: "秒", min: 1, max: 86400,
+         hint: "默认 900 秒，等待越久频率越低（1 天后每小时、7 天后每 6 小时）"}
+      - {key: "retry.max_hours", label: "最长等待", type: "float", unit: "小时", min: 0,
+         hint: "超时后转为普通上传；仅「秒传优先」模式有效"}
+  - title: 入库通知
+    fields:
+      - {key: "notify.enabled", label: "启用通知", type: "bool",
+         hint: "上传完成后通知 symedia 等程序，即时生成 STRM 等媒体文件"}
+      - {key: "notify.on", label: "触发时机", type: "select",
+         options: {rapid_hit: "秒传成功时（推荐）", uploaded: "普通上传完成时", both: "两者都通知"},
+         hint: "「仅秒传」模式下选择第一项即可"}
+      - {key: "notify.url", label: "symedia 地址", type: "text", placeholder: "http://172.17.0.1:8095",
+         hint: "只填协议、主机和端口，接口路径与参数会自动补全"}
+      - {key: "notify.path_prefix", label: "路径前缀", type: "text", advanced: true,
+         hint: "对方看到的文件路径开头，默认匹配 symedia 的标准挂载"}
+      - {key: "notify.query", label: "附加参数", type: "text", advanced: true,
+         hint: "附加在请求地址后的固定参数，留空使用默认值"}
+      - {key: "notify.auth", label: "认证信息", type: "secret", advanced: true,
+         hint: "对方启用认证时填写，如 Basic xxxxx"}
+      - {key: "notify.timeout", label: "超时", type: "float", unit: "秒", min: 1, max: 120, advanced: true,
+         hint: "超时同样视为已送达，不会重复发送"}
+      - {key: "notify.retries", label: "失败重试", type: "int", unit: "次", min: 0, max: 5, advanced: true}
+  - title: 网页面板
+    fields:
+      - {key: "http.enabled", label: "启用网页面板", type: "bool", restart: true,
+         hint: "关闭后需修改配置文件并重启容器才能重新打开"}
+      - {key: "http.auth.enabled", label: "访问需要登录", type: "bool"}
+      - {key: "http.auth.mode", label: "登录方式", type: "select",
+         options: {form: "登录页（推荐）", basic: "浏览器认证弹窗（Basic Auth）"}}
+      - {key: "http.auth.username", label: "用户名", type: "text"}
+      - {key: "http.auth.password", label: "密码", type: "secret",
+         hint: "修改后所有已登录的浏览器需要重新登录"}
+      - {key: "http.auth.session_hours", label: "登录有效期", type: "int", unit: "小时", min: 1, max: 8760}
+      - {key: "http.auth.trust_forwarded_ip", label: "信任反向代理的来源 IP", type: "bool", advanced: true,
+         hint: "仅在反向代理之后开启；直连时开启会使登录限速失效"}
+      - {key: "http.port", label: "端口", type: "int", min: 1, max: 65535, restart: true,
+         hint: "默认 9844；修改后 compose 中的端口映射也需同步调整"}
+      - {key: "http.public_url", label: "公开地址", type: "text", advanced: true, placeholder: "https://up.example.com",
+         hint: "可选，显示在登录页底部"}
+      - {key: "http.host", label: "监听地址", type: "text", restart: true, advanced: true,
+         hint: "0.0.0.0 表示监听所有网卡，通常无需修改"}
+  - title: 日志
+    fields:
+      - {key: "log_level", label: "日志级别", type: "select", restart: true,
+         options: {DEBUG: "调试（DEBUG）", INFO: "常规（INFO，推荐）", WARNING: "警告（WARNING）", ERROR: "错误（ERROR）"}}

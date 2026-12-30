@@ -1,4 +1,4 @@
-name: Rust 版测试
+name: 测试与发布
 
 on:
   workflow_dispatch:
@@ -10,10 +10,12 @@ on:
   push:
     branches: [main]
     paths: &paths
-      - "rust/**"
-      - "app/**"                      # Python 版是标准答案，改了也要重新比对
+      - "src/**"
+      - "tests/**"
+      - "data/**"
+      - "static/**"
       - "config/config.example.yaml"
-      - "constraints.txt"
+      - "Cargo.*"
       - "LICENSE"
       - "Dockerfile"
       - ".dockerignore"
@@ -28,33 +30,18 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: rust
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
-            rust/target
-          key: rust-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
+            target
+          key: rust-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt && rustup default stable
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      - name: 与 Python 版逐项比对
-        run: |
-          pip install -q -r ../requirements.txt -c ../constraints.txt
-          cargo build --locked --bins --examples
-          python tests/parity.py
-          python tests/parity_cleanup.py
-          python tests/parity_upload.py
-          python tests/parity_transfer.py
-          python tests/parity_panel.py
 
   # 每次都构建并试跑镜像；只有人手动触发并勾选 publish 才会发布，合并代码不会自动发布。
   image:
@@ -93,8 +80,8 @@ jobs:
           cache-to: type=gha,scope=rust-arm64,mode=max
       - name: 试跑两种架构
         run: |
-          rust/tests/image.sh upilot-mini:amd64 linux/amd64
-          rust/tests/image.sh upilot-mini:arm64 linux/arm64
+          tests/image.sh upilot-mini:amd64 linux/amd64
+          tests/image.sh upilot-mini:arm64 linux/arm64
 
       - name: 标签
         id: tags

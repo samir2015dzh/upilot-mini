@@ -7,10 +7,9 @@
 
 > 与 UPilot 官方镜像无关，是按公开行为复刻的「只保留秒传这一条链路」的精简实现。
 
-当前版本 **v0.3.0**：换成了 Rust 写的程序，配置、状态库、面板和接口都不变。变化见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本 **v0.4.0**：内部重写，配置、状态库、面板和接口都不变。变化见 [CHANGELOG.md](CHANGELOG.md)。
 
-> **还没有用真实 115 账号验证过。** 功能都与 Python 版逐项比对过，但用的是模拟的 115。
-> 升级后请先看一会儿日志；有问题随时能退回 Python 版，见下面的「从 0.2 升级」。
+> 所有功能都对着模拟的 115 测过，**秒传命中和洗版删除还没有用真实账号核实过**。升级后请先看一会儿日志。
 
 ## 0. 直接拉镜像（不用自己构建）
 
@@ -22,34 +21,21 @@ docker pull ghcr.io/samir2015dzh/upilot-mini:latest   # 备用：GHCR（私有�
 每次发布除了 `:latest` 还有固定标签 `:sha-<提交前 7 位>`，生产环境建议钉死它，出问题再换成另一个回滚。
 镜像由 GitHub Actions 构建（多架构），全部测试通过后**由人手动发布**，合并代码不会自动推。
 
-### 从 0.2（Python 版）升级
+### 升级和退回
 
-1. 先停掉，再备份配置目录：
+先停掉、备份配置目录，再拉新镜像。从 0.2（Python 版）或 0.3 升级都一样，其他不用改：
 
-   ```bash
-   docker compose down
-   ```
+```bash
+docker compose down && sudo cp -a config config-backup
+```
 
-   ```bash
-   sudo cp -a config config-0.2
-   ```
+```bash
+docker compose pull && docker compose up -d --no-build
+```
 
-2. 把 compose 里的镜像改成 `samir2013dzh/upilot-mini:latest`，其他都不用改，然后：
-
-   ```bash
-   docker compose pull && docker compose up -d --no-build
-   ```
-
-3. 看看日志有没有报错。洗版默认会把 115 上的旧版移进回收站，与 Python 版相同；
-   想先观察，升级前在设置里打开「洗版演练模式」。
-
-   ```bash
-   docker compose logs -f
-   ```
-
-- **退回 Python 版**：把镜像改成 `samir2013dzh/upilot-mini:sha-242a56e` 再启动，配置和状态库可以直接接着用。
-- 容器里的命令变了：`python /app/app/main.py login` 改成 `upilot-mini login`，`--dry-run` 和 `scan-once` 也一样。
-- 试过 `:rust` 镜像的，把那个试用容器删掉即可，这个标签不再更新。
+- 退回：把镜像改成 `samir2013dzh/upilot-mini:sha-9bc977b`（0.3.0）或 `:sha-242a56e`（最后的 Python 版）再启动，配置和状态库直接接着用。
+- 从 0.2 升级的，容器里的命令变了：`python /app/app/main.py login` 改成 `upilot-mini login`，`--dry-run` 和 `scan-once` 也一样。
+- 洗版默认会把 115 上的旧版移进回收站；想先观察，升级前在设置里打开「洗版演练模式」。
 
 用镜像跑（不本地构建）：
 
@@ -136,7 +122,10 @@ docker compose exec upilot-mini upilot-mini login              # 在运行中的
 分块上传（默认 10MB 分块，超过 97.6 GiB 的文件自动放大分块、保证不超过 OSS 的 10000 片；OSS 多段上传；upload_id / callback / oss_url 落库 → 暂停或重启后从已传分块继续）
 ```
 
-不重复读盘的四道防线：秒传命中根本不读文件 → SHA1 落库后不再重算 → 同 path+size+mtime 的扫描去重 → 稳定判定（避免文件还在写就上传）。下载器预分配了完整大小时，只看 size/mtime 不够，旁边还有 `.aria2` / `.!qB` / `.part` 等控制文件就先不算 SHA1。扫描时用目录里已经列出的文件名判断控制文件，已经传完的记录不再探。不用 inotify（NAS 上的 CIFS/NFS 挂载通知不可靠）。
+不重复读盘的四道防线：秒传命中根本不读文件 → SHA1 落库后不再重算 → 同 path+size+mtime 的扫描去重 → 稳定判定（避免文件还在写就上传）。下载器预分配了完整大小时，只看 size/mtime 不够，旁边还有 `.aria2` / `.!qB` / `.part` 等控制文件就先不算 SHA1。扫描时用目录里已经列出的文件名判断控制文件，已经传完的记录不再探。
+
+监控目录在本机硬盘上（ext4、xfs、btrfs、zfs 等）时，由系统内核通知哪些目录有变化（inotify），没动静的不再逐个看，另外每小时全部看一遍兜底。
+网络盘（CIFS/NFS）、mergerfs 等的通知不可靠，会自动退回每轮全看，日志里有一行「不能只看有改动的目录」说明原因。
 
 文件被覆盖（size/mtime 变化）会被识别为新文件，旧 SHA1 与断点作废重来。
 
@@ -330,6 +319,7 @@ setfacl -R -d -m u:1000:rwx /data/media     # 默认 ACL，新下载的文件也
 - **怎么算同一集**：只看季集号（`S01E01`、`1x01`、`第12集`、`第一百零五集`、`EP05`、`S00E01` / `SP01` 特别篇等），文件格式、画质标签、字幕组都不管。`PROPER` / `REPACK` / `v2` 也不改变「是不是同一集」。
 - **怎么算最新**：看本地文件的修改时间，后下载的算新；对不上本地记录时才看 115 上的上传时间；时间还并列的话，带 `PROPER` / `REPACK` / `v2` 的算新；再分不清就不动手。
 - **多部剧放同一文件夹**：默认要求剧名也有共同词，`Alpha S01E01` 不会顶掉 `Beta S01E01`。要改的话用 `upload.cleanup_title_match`（`auto` / `ignore` / `same`）。
+  只要有一个共同词就算同一部，所以把 `Love Story` 和 `Love Island` 这样的剧平铺在一个文件夹里时，请改成 `same`。没带剧名、分不清是谁的，一律不动。
 - **想先看看会删什么**：打开 `upload.cleanup_dry_run`，只写日志和面板提示，不真删。
 - **安全带**：一次要删的旧版本超过 `upload.cleanup_max_delete`（默认 3）就整体跳过；新版还没传成功时，旧版不会被删光；认不出季集的文件一律不碰。
 - **同一个目录一次只清一处**：上传后的清理和定时巡检会排队，已经删掉的不再参与比较，不会把同一集的两份都删掉。
@@ -351,6 +341,7 @@ setfacl -R -d -m u:1000:rwx /data/media     # 默认 ACL，新下载的文件也
 | `Show.S00E01.mkv`、`Show.SP01.mkv` | `s00e001`（特别篇） |
 | `某剧 第一百零五集.mkv`、`某剧 第一千零一集.mkv` | `e105`、`e1001` |
 | `Show.S01E01.PROPER.mkv` / `REPACK` / `v2` | 仍是 `s01e001`；时间并列时修订标记算新 |
+| `综艺 第4期（上）.mkv`、`（下）`、`第4期 加更.mkv`、`Show S01E05 part 2.mkv` | 各算各的，不会互相顶掉 |
 | `Movie (2012).mkv`、`Show 1920x1080.mkv` | 认不出，不动（年份、分辨率不会当集号） |
 
 判「最新」的顺序：
@@ -424,7 +415,7 @@ docker compose run --rm upilot-mini scan-once
 
 ## 7. 目录结构
 
-`resolve_upload_target()` 按监控根目录算相对路径，秒传与分块上传用同一个 pid，所以结构会保留：
+文件夹结构按监控目录下的相对路径原样保留：
 
 | 本地 | 115 |
 | --- | --- |
@@ -454,17 +445,28 @@ docker compose run --rm upilot-mini scan-once
 
 ## 9. 开发
 
-程序在 `rust/`，编译、测试和发布的方法见 [rust/README.md](rust/README.md)。
-
-`app/` 是原来的 Python 版。它不再发布镜像，留着当标准答案：Rust 版的测试会用同样的输入跑两版，结果必须一致。
-它自己的测试：
-
 ```bash
-pip install PyYAML ruff                # 离线测试只需要 PyYAML（115 客户端全部用替身）；Python >= 3.12
-ruff check app                         # 与 CI 同一套规则（ruff.toml：F + B）
-python tests/test_flow.py              # 90 个离线用例，约 50 秒
+cargo test                                # 全部测试，不联网，约 20 秒
+cargo build --release
+UPILOT_CONFIG=/path/config.yaml ./target/release/upilot-mini --dry-run
+tests/image.sh <镜像>                      # 镜像冒烟测试，需要 Docker
 ```
+
+- `src/`：程序。`data/settings.yaml`：全部设置项的默认值和面板文案。`static/`：面板页面，编译进程序。
+- `tests/service.rs`：整个服务对着假的 115、阿里云和通知接口跑。
+- `tests/cases.txt`：409 条「输入 ⇒ 应有的结果」，管着集数识别、洗版删哪个、加密和错误码。最初由 Python 版和 p115 官方库给出。
+  改了规则用 `UPDATE_CASES=1 cargo test --test cases` 重写，**再逐行看差异**。
+- 正式程序只把 cookie 发给 115。普通上传的数据直接传给阿里云，用 115 发的临时令牌，不带 cookie。
+
+**跟进 p115**：协议照着 Python 库 p115 写。`.github/workflows/p115-upstream.yml` 每周对比我们用到的函数，并用最新版出题让程序核对。
+有变化就开 issue，**由人确认后再改**，不会自动改代码或发布。
+
+**发布镜像**：只能手动。Actions →「测试与发布」→ Run workflow，分支选 `main`，勾选 publish。
+全部测试和两种架构的镜像试跑都通过后，才会推送 `:latest` 和 `:sha-<提交前 7 位>`。
 
 ## 许可证
 
 [GPLv3](LICENSE)。可以自由使用、修改和分发；分发修改后的版本时，也要按 GPLv3 公开源码。
+
+`src/cipher.rs` 移植自 p115cipher 0.0.6。它的许可证全文是 GPLv3，PyPI 上却写着 MIT，这里按更严格的 GPLv3 处理。
+镜像里的 `/usr/share/doc/upilot-mini/` 附有用到的开源库各自的许可证。

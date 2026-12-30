@@ -2,7 +2,7 @@
 
     python tools/p115_upstream.py --report report.md
 
-下载 constraints.txt 里锁定的版本和 PyPI 最新版，只比对 WATCH 列出的函数（忽略注释和说明文字）。
+下载程序照着写的那个版本（PINNED）和 PyPI 最新版，只比对 WATCH 列出的函数（忽略注释和说明文字）。
 有变化时把差异写进 --report 指定的文件，没有变化就不生成。
 
 只解析下载到的源码、绝不执行：所以只收 wheel（装 sdist 会运行里面的脚本），也不需要安装。
@@ -14,14 +14,14 @@ import argparse
 import ast
 import difflib
 import hashlib
-import re
 import subprocess
 import sys
 import tempfile
 import zipfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+# 程序里的协议代码照着哪个版本写的。看过差异、确认跟上之后再改
+PINNED = {"p115client": "0.0.9.7.2", "p115cipher": "0.0.6", "p115oss": "0.1.2"}
 MAX_REPORT = 60_000             # GitHub 单条 issue 最多 65536 个字符
 
 # 包 → {文件: [函数 / 类.方法 / 常量]}；值为 None 表示整个包都比（体积很小，且全部是协议代码）
@@ -43,14 +43,6 @@ WATCH: dict[str, dict[str, list[str]] | None] = {
     "p115cipher": None,
     "p115oss": None,
 }
-
-
-def pinned(package: str) -> str:
-    text = (ROOT / "constraints.txt").read_text(encoding="utf-8")
-    m = re.search(rf"^{re.escape(package)}==(\S+)", text, re.M)
-    if not m:
-        raise SystemExit(f"constraints.txt 里没有 {package} 的版本")
-    return m.group(1)
 
 
 def fetch(package: str, version: str | None, dest: Path) -> tuple[str, dict[str, str]]:
@@ -119,7 +111,7 @@ def main() -> int:
     versions, diffs, digest = [], [], hashlib.sha256()
     with tempfile.TemporaryDirectory() as d:
         for package, spec in WATCH.items():
-            old_v, old_files = fetch(package, pinned(package), Path(d, package, "old"))
+            old_v, old_files = fetch(package, PINNED[package], Path(d, package, "old"))
             new_v, new_files = fetch(package, None, Path(d, package, "new"))
             versions.append(f"| {package} | {old_v} | {new_v} |")
             old, new = extract(old_files, spec), extract(new_files, spec)
@@ -139,7 +131,7 @@ def main() -> int:
         print("我们用到的部分没有变化")
         return 0
     body = "\n".join([
-        "上游 p115 改动了我们用到的代码。请看差异，判断要不要跟进；确认后再改代码、升级 `constraints.txt`。", "",
+        "上游 p115 改动了我们用到的代码。请看差异，判断要不要跟进；确认后再改代码、升级 `tools/p115_upstream.py` 里的 `PINNED`。", "",
         "| 包 | 锁定版 | 最新版 |", "|---|---|---|", *versions, "",
         f"共 {len(diffs)} 处变化：", "", *diffs])
     if len(body) > MAX_REPORT:

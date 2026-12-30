@@ -2,7 +2,7 @@ name: 检查 p115 上游变化
 
 # 每周看一次 PyPI 上最新的 p115，有问题就开 issue，由人决定要不要跟进；不会自动改代码，也不会自动发布。
 #   源码：与锁定版对比，只看我们用到的函数（名单在 tools/p115_upstream.py）
-#   答案：用最新版生成加密、签名和错误码数据，让 Rust 版跑一遍，必须一致
+#   答案：用最新版生成加密、签名和错误码数据，让我们的程序跑一遍，必须一致
 on:
   workflow_dispatch:
   schedule:
@@ -55,15 +55,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"      # p115client 0.0.9.8.6 起在 3.12 上无法导入
-      - run: cargo build --locked --examples
-        working-directory: rust
+      - run: cargo test --locked --test cases --no-run
       - name: 核对
         id: run
-        working-directory: rust
         run: |
-          pip install -q p115client p115oss p115cipher PyYAML
+          pip install -q p115client p115oss p115cipher
           echo "versions=$(pip list --format=freeze | grep -E '^p115(client|oss|cipher)==' | sort | paste -sd' ')" >> "$GITHUB_OUTPUT"
-          if ! python -W ignore tests/parity_upload.py --protocol > log.txt 2>&1; then
+          if ! { python -W ignore tools/p115_answers.py answers.txt && CASES=$PWD/answers.txt cargo test --locked --test cases; } > log.txt 2>&1; then
             echo "failed=true" >> "$GITHUB_OUTPUT"
           fi
           cat log.txt
@@ -92,8 +90,8 @@ jobs:
             exit
           fi
           {
-            echo "用最新版 p115（$VERSIONS）生成的数据，Rust 版跑出来不一样，或者最新版跑不起来。"
-            echo "请人工确认后再改 \`rust/src/cipher.rs\`、\`client.rs\` 或 \`error.rs\`。[运行记录]($RUN)"
+            echo "用最新版 p115（$VERSIONS）生成的数据，我们的程序跑出来不一样，或者最新版跑不起来。"
+            echo "请人工确认后再改 \`src/cipher.rs\`、\`client.rs\` 或 \`error.rs\`。[运行记录]($RUN)"
             printf '\n~~~~~~\n%s\n~~~~~~\n\n<!-- %s -->\n' "$LOG" "$mark"
           } > body.md
-          gh issue create --title "Rust 版与最新版 p115 的结果不一致" --body-file body.md
+          gh issue create --title "程序与最新版 p115 的结果不一致" --body-file body.md
