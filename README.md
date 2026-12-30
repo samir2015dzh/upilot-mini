@@ -7,7 +7,7 @@
 
 > 与 UPilot 官方镜像无关，是按公开行为复刻的「只保留秒传这一条链路」的精简实现。
 
-当前版本 **v0.4.0**：内部重写，配置、状态库、面板和接口都不变。变化见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本 **v0.4.1**：修复秒传一直不命中。0.4 起内部重写，配置、状态库、面板和接口都不变。变化见 [CHANGELOG.md](CHANGELOG.md)。
 
 > 所有功能都对着模拟的 115 测过，**秒传命中和洗版删除还没有用真实账号核实过**。升级后请先看一会儿日志。
 
@@ -33,7 +33,7 @@ docker compose down && sudo cp -a config config-backup
 docker compose pull && docker compose up -d --no-build
 ```
 
-- 退回：把镜像改成 `samir2013dzh/upilot-mini:sha-9bc977b`（0.3.0）或 `:sha-242a56e`（最后的 Python 版）再启动，配置和状态库直接接着用。
+- 退回：把镜像改成 `samir2013dzh/upilot-mini:sha-242a56e`（最后的 Python 版）再启动，配置和状态库直接接着用。0.3.0 和 0.4.0 秒传不了，不要用。
 - 从 0.2 升级的，容器里的命令变了：`python /app/app/main.py login` 改成 `upilot-mini login`，`--dry-run` 和 `scan-once` 也一样。
 - 洗版默认会把 115 上的旧版移进回收站；想先观察，升级前在设置里打开「洗版演练模式」。
 
@@ -454,7 +454,7 @@ tests/image.sh <镜像>                      # 镜像冒烟测试，需要 Docke
 
 - `src/`：程序。`data/settings.yaml`：全部设置项的默认值和面板文案。`static/`：面板页面，编译进程序。
 - `tests/service.rs`：整个服务对着假的 115、阿里云和通知接口跑。
-- `tests/cases.txt`：409 条「输入 ⇒ 应有的结果」，管着集数识别、洗版删哪个、加密和错误码。最初由 Python 版和 p115 官方库给出。
+- `tests/cases.txt`：411 条「输入 ⇒ 应有的结果」，管着集数识别、洗版删哪个、加密和错误码。最初由 Python 版和 p115 官方库给出。
   改了规则用 `UPDATE_CASES=1 cargo test --test cases` 重写，**再逐行看差异**。
 - 正式程序只把 cookie 发给 115。普通上传的数据直接传给阿里云，用 115 发的临时令牌，不带 cookie。
 
