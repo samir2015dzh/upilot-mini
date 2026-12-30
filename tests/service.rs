@@ -80,7 +80,9 @@ fn sealed(v: &Value) -> Option<Response> {
     let block = lz4_flex::block::compress(v.to_string().as_bytes());
     let mut raw = (block.len() as u16).to_le_bytes().to_vec();
     raw.extend(block);
-    reply(200, encrypt(&raw))
+    let mut body = encrypt(&raw);
+    body.extend(b"twelve bytes"); // 真的 115 在密文后面还带 12 字节
+    reply(200, body)
 }
 
 fn hit() -> Option<Response> {
@@ -423,7 +425,7 @@ fn every_kind_of_answer_ends_in_the_right_state() {
     }
     let r = app.expect("甲/没有.mkv", "待重试", "已问 3 次");
     assert_eq!(r["retry_count"], 3, "短间隔 2 次，之后改成长间隔");
-    app.expect("甲/乱码.mkv", "待重试", "已问 3 次");
+    app.expect("甲/乱码.mkv", "待重试", "115 的应答有问题");
     assert!(fs::exists(app.path("甲/没有.mkv")).unwrap());
     let net = net.lock().unwrap();
     let info = net.calls.iter().filter(|c| c.path == "/files/uploadinfo");

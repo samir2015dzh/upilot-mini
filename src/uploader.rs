@@ -669,7 +669,11 @@ impl Uploader {
         let answer = match answer {
             Ok(r) => {
                 self.reopen();
-                if r.hit { Ok(r.file_id) } else { Err(r.reason) }
+                if r.hit {
+                    Ok(r.file_id)
+                } else {
+                    Err((r.reason, "云端还没有相同文件".into()))
+                }
             }
             // 这几种都不是「没命中」，不能推高重试次数，交给 on_error 分别处理
             Err(e) if e.is_passing() => return Err(e),
@@ -682,7 +686,8 @@ impl Uploader {
                 } else {
                     warn!(target: LOG, "秒传请求失败，按没命中处理：{name}：{text}");
                 }
-                Err(text)
+                let shown = format!("115 的应答有问题（{}）", head(text.clone()));
+                Err((text, shown))
             }
         };
         {
@@ -692,7 +697,9 @@ impl Uploader {
         }
         match answer {
             Ok(file_id) => self.finish(rec, &dir, dir_id, &file_id, Via::Rapid, cloud),
-            Err(why) if self.on_miss(rec, &why)? => self.upload(rec, sha1, &dir, dir_id, cloud),
+            Err((why, shown)) if self.on_miss(rec, &why, &shown)? => {
+                self.upload(rec, sha1, &dir, dir_id, cloud)
+            }
             Err(_) => Ok(()),
         }
     }
@@ -789,7 +796,8 @@ impl Uploader {
     }
 
     /// 没命中：排队等下次再问，或者转普通上传。返回 true 表示现在就该普通上传。
-    fn on_miss(&self, rec: &Record, why: &str) -> Result<bool> {
+    /// `shown` 是面板上写的原因。
+    fn on_miss(&self, rec: &Record, why: &str, shown: &str) -> Result<bool> {
         let cfg = self.cfg();
         let name = base_name(&rec.path);
         if cfg.allow_upload && (rec.size as f64) < cfg.small_bytes {
@@ -831,7 +839,7 @@ impl Uploader {
         let message = if cfg.allow_upload {
             format!("第 {count} 次重试已排入队列（只重发校验请求）")
         } else {
-            format!("云端还没有相同文件，约 {text}后再问（不会真上传，已问 {count} 次）")
+            format!("{shown}，约 {text}后再问（不会真上传，已问 {count} 次）")
         };
         self.set(
             &rec.path,

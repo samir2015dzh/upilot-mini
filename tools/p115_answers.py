@@ -56,6 +56,7 @@ def decrypt() -> None:
     for blocks in replies:
         raw = b"".join(len(b).to_bytes(2, "little") + b for b in blocks)
         body = bytes(aes_cbc_encrypt(raw, p115cipher.AES_KEY, p115cipher.AES_IV))
+        body += rnd.randbytes(rnd.choice([0, 12, 12, 5]))   # 真的应答在密文后面还带 12 字节
         add("decrypt", body.hex(), bytes(p115cipher.ecdh_aes_decrypt(body)).hex())
 
 

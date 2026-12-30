@@ -2,7 +2,7 @@
 //!
 //! SPDX-License-Identifier: GPL-3.0-only
 //! 协议和常量移植自 p115cipher 0.0.6（作者 ChenyangGao，GPLv3，
-//! https://github.com/ChenyangGao/p115client）。`tests/parity.py` 会用 p115cipher 生成数据来核对。
+//! https://github.com/ChenyangGao/p115client）。`tools/p115_answers.py` 用 p115cipher 出题来核对。
 
 use aes::Aes128;
 use base64::Engine;
@@ -38,11 +38,13 @@ pub fn encrypt(data: &[u8]) -> Vec<u8> {
 }
 
 /// 解密应答：AES 解开后是一串「2 字节长度 + LZ4 块」。
+///
+/// 115 在密文后面还带 12 字节，凑不满 16 字节的零头要丢掉。
 pub fn decrypt(data: &[u8]) -> Result<Vec<u8>, String> {
-    let mut plain = data.to_vec();
+    let mut plain = data[..data.len() & !15].to_vec();
     cbc::Decryptor::<Aes128>::new(&AES_KEY.into(), &AES_IV.into())
         .decrypt_padded::<NoPadding>(&mut plain)
-        .map_err(|_| format!("应答不是加密数据（{} 字节）", data.len()))?;
+        .expect("长度已截成 16 的倍数");
     let mut rest = unpad(&plain);
     let mut out = Vec::new();
     while rest.len() > 2 {
