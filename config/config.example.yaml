@@ -54,7 +54,7 @@ upload:
   # 115 自身行为：同名会自动改名成 "xxx (1).mkv"。
   conflict_strategy: overwrite
   # 传完就删掉监控目录里的本地源文件（破坏性，默认 false）。
-  # 播放不受影响：symedia 建好 strm 后直接从云端读。只删文件，不删目录。
+  # 播放不受影响：strm 直接从云端读。只删文件，不删目录。
   delete_after_upload: false
 
   # 洗版：同一集重下后，同一文件夹里只留最新下载的那份，旧的进 115 回收站（可恢复，本地文件不动）。
@@ -90,6 +90,17 @@ notify:
   on: rapid_hit                 # rapid_hit | uploaded | both
   timeout: 10
   retries: 2
+
+strm:
+  # 文件进入 115 后，直接在本地生成 strm（不用再经过 symedia）。只对开启之后传完的文件生效
+  enabled: false
+  dir: "/media/strm"            # 容器内的输出目录，要先在 compose 里挂载为可写
+  root: ""                      # 可选：输出目录里省略的 115 目录，例：/UPILOT-mini
+  url: ""                       # 链接开头。CloudDrive2 只填 http://<ip>:19798 就行
+  path_prefix: ""               # 115 在 CloudDrive2 里的目录，例：/115open
+  encode: all                   # all = CloudDrive2 | path = 编码但保留 / | raw = 原样（挂载路径、Alist）
+  # 视频旁边跟着复制的文件；[] = 不复制
+  extra_suffixes: [".nfo", ".jpg", ".jpeg", ".png", ".webp", ".srt", ".ass", ".ssa", ".sub", ".idx", ".sup", ".vtt"]
 
 state:
   db: "/config/state.db"        # SQLite：SHA1 缓存、断点、状态

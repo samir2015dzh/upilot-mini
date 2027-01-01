@@ -23,6 +23,8 @@ services:
       #   setfacl -R -d -m u:1000:rwx /path/to/your/media   # 新文件也继承
       # 只读监控（不开删除）时用 :ro 更稳妥
       - /path/to/your/media:/media/source:rw
+      # 可选：开了「生成 strm」才需要，strm 写到这里（要可写，归 uid 1000；不能放在监控目录里面）
+      # - /path/to/your/strm:/media/strm
     ports:
       # 只在本机开放状态页；不需要可以删掉
       - "127.0.0.1:9844:9844"

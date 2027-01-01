@@ -7,7 +7,7 @@
 
 > 与 UPilot 官方镜像无关，是按公开行为复刻的「只保留秒传这一条链路」的精简实现。
 
-当前版本 **v0.4.1**：修复秒传一直不命中。0.4 起内部重写，配置、状态库、面板和接口都不变。变化见 [CHANGELOG.md](CHANGELOG.md)。
+当前版本 **v0.5.0**：可以直接生成 strm（默认关）。变化见 [CHANGELOG.md](CHANGELOG.md)。
 
 > 所有功能都对着模拟的 115 测过，**秒传命中和洗版删除还没有用真实账号核实过**。升级后请先看一会儿日志。
 
@@ -154,6 +154,7 @@ docker compose exec upilot-mini upilot-mini login              # 在运行中的
 | `retry.max_count` | 5 | 前 N 轮用短间隔；`rapid_then_upload` 下超过就算重试耗尽 |
 | `retry.long_interval_seconds` | 900 | 仅 `rapid_only`：短间隔用完后改成这个节奏 |
 | `retry.long_backoff` | 24h→3600s，168h→21600s | 仅 `rapid_only`：等得越久问得越少。设成 `[]` 就一直按 `long_interval_seconds` |
+| `strm.*` | 关 | 文件进入 115 后直接生成 strm，见 §5「生成 strm」 |
 | `http.health_stall_seconds` | 600 | 程序卡住超过这么多秒，容器会显示 unhealthy |
 | `retry.max_hours` | 12 | 仅 `rapid_then_upload`：等超过这么多小时就改成真上传 |
 | `http.enabled` / `port` | true / 9844 | Web 仪表盘与 JSON API |
@@ -293,9 +294,34 @@ notify:
 - 通知失败只写日志，**不影响上传本身**；`timeout` / `retries` 可调。
 - 对方要认证就填 `auth`（`Basic xxx` / `Bearer xxx`），会作为 `Authorization` 头带上。
 
+### 生成 strm（可选，不用 symedia）
+
+打开后，文件一进入 115（秒传命中或上传完成），程序就在本地写一个同名的 `.strm`，媒体服务器扫这个目录就能播放。
+播放仍然要靠 CloudDrive2（或 Alist、本机挂载），这里省掉的只是 symedia 建 strm 这一步。
+
+1. 在 compose 里挂一个可写的目录，归 uid 1000，**不能放在监控目录里面**：
+
+```yaml
+      - /path/to/your/strm:/media/strm
+```
+
+2. 设置页「生成 strm」填好，保存后页面上会显示一条生成的内容示例，**拿它和现有的 strm 对一下再放心用**：
+
+| 播放方式 | 链接开头 `strm.url` | 115 挂载名 `strm.path_prefix` | 路径写法 `strm.encode` |
+|---|---|---|---|
+| CloudDrive2 | `http://<ip>:19798` | `/115open` | `all` |
+| Alist | `http://<ip>:5244/d` | `/115` | `path` |
+| 本机挂载路径 | 留空 | `/CloudNAS/CloudDrive/115open` | `raw` |
+
+- **放在哪**：保留 115 的目录结构。`/TVs/剧/S01/a.mkv` → `/media/strm/TVs/剧/S01/a.strm`。`strm.root` 可以省掉开头的一段。
+- **只管开启之后传完的文件**，以前传的不会补。同一位置已有内容不同的 strm 会换成新的。
+- **字幕、nfo、海报**：复制视频所在目录和各级上层目录里的，来得晚的也会补。已经有的，只有源文件更新过才换。洗版不会删它们。
+- **写不进去**：不影响上传，任务说明里会写原因，修好后自动补上。
+- 用了这个就可以关掉「入库通知」，免得 symedia 再建一遍。
+
 ### 传完就删掉本地源文件（可选）
 
-`upload.delete_after_upload: true` 时，传完（秒传命中或上传完成）会把监控目录里的源文件删掉，省空间。不影响播放：播放用的是 symedia 建好的 strm，直接读 115。
+`upload.delete_after_upload: true` 时，传完（秒传命中或上传完成）会把监控目录里的源文件删掉，省空间。不影响播放：播放用的是 strm，直接读 115。
 
 要先满足两个条件，否则删不动：
 
@@ -325,7 +351,7 @@ setfacl -R -d -m u:1000:rwx /data/media     # 默认 ACL，新下载的文件也
 - **同一个目录一次只清一处**：上传后的清理和定时巡检会排队，已经删掉的不再参与比较，不会把同一集的两份都删掉。
 - 每次替换都会在日志里留一行，面板概览也会显示最近 5 次。
 
-删的只是 115 上的文件，symedia 之前给旧版建好的 strm 不会自动消失，等它自己扫到差异再处理。
+开了「生成 strm」时，旧版的 strm 会一起删掉。没开的话，symedia 给旧版建好的 strm 不会自动消失，等它自己扫到差异再处理。
 
 <details>
 <summary>细节：认得哪些写法、新旧怎么判（点开看）</summary>

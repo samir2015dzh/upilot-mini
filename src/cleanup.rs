@@ -420,6 +420,7 @@ impl Uploader {
         }
         if !done.is_empty() {
             self.store.add_replacement(dir, kept, &done, basis, false)?;
+            self.follow_cleanup(dir, kept, &done)?;
         }
         Ok(Some(done))
     }
@@ -481,9 +482,9 @@ impl Uploader {
             let Some(id) = cloud.cached_dir(root)? else {
                 continue;
             };
-            // (目录, 第几层)，深度优先
-            let mut todo = vec![(id, 0)];
-            while let Some((id, level)) = todo.pop() {
+            // (目录, 路径, 第几层)，深度优先
+            let mut todo = vec![(id, root.trim_end_matches('/').to_string(), 0)];
+            while let Some((id, dir, level)) = todo.pop() {
                 if self.shared().stopping || !seen.insert(id) {
                     continue;
                 }
@@ -508,10 +509,11 @@ impl Uploader {
                 self.sweep_ok();
                 scanned += 1;
                 if level < depth {
-                    let dirs = entries.iter().rev().filter_map(|e| e.dir_id);
-                    todo.extend(dirs.map(|d| (d, level + 1)));
+                    let dirs = entries.iter().rev();
+                    let dirs = dirs.filter_map(|e| Some((e.dir_id?, format!("{dir}/{}", e.name))));
+                    todo.extend(dirs.map(|(id, path)| (id, path, level + 1)));
                 }
-                self.sweep_dir(root, entries, cloud, &mut trashed)?;
+                self.sweep_dir(&dir, entries, cloud, &mut trashed)?;
             }
         }
         Ok(scanned)
@@ -519,7 +521,7 @@ impl Uploader {
 
     fn sweep_dir(
         &self,
-        root: &str,
+        dir: &str,
         entries: Vec<Entry>,
         cloud: &dyn Cloud,
         trashed: &mut HashSet<String>,
@@ -534,10 +536,10 @@ impl Uploader {
             }
             match outcome {
                 Ok(plan) => {
-                    self.carry_out(root, &plan, cloud, trashed)?;
+                    self.carry_out(dir, &plan, cloud, trashed)?;
                 }
                 Err(note) => {
-                    info!(target: LOG, "同集巡检：{key}（目录 {root}）有 {n} 条同集文件：{note}");
+                    info!(target: LOG, "同集巡检：{key}（目录 {dir}）有 {n} 条同集文件：{note}");
                 }
             }
         }

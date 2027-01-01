@@ -447,6 +447,30 @@ impl Store {
         Ok(())
     }
 
+    // ---------- 没写成的 strm ----------
+
+    pub fn add_pending_strm(&self, cloud_path: &str) -> Result<()> {
+        self.db().execute(
+            "INSERT OR REPLACE INTO meta(k,v) VALUES(?,'')",
+            [format!("strm:{cloud_path}")],
+        )?;
+        Ok(())
+    }
+
+    pub fn pending_strm(&self) -> Result<Vec<String>> {
+        self.db()
+            .prepare_cached("SELECT substr(k, 6) FROM meta WHERE k>='strm:' AND k<'strm;'")?
+            .query_map([], |r| r.get(0))?
+            .collect()
+    }
+
+    /// 返回原来有没有。
+    pub fn drop_pending_strm(&self, cloud_path: &str) -> Result<bool> {
+        let key = format!("strm:{cloud_path}");
+        let n = self.db().execute("DELETE FROM meta WHERE k=?", [key])?;
+        Ok(n > 0)
+    }
+
     /// 把整个库拷到 `dest`，返回字节数。先写临时文件再替换，中途失败不会弄坏上一份备份。
     pub fn backup(&self, dest: &str) -> std::result::Result<u64, Box<dyn std::error::Error>> {
         let tmp = format!("{dest}.{}.tmp", std::process::id());

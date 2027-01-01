@@ -628,6 +628,105 @@ fn older_versions_go_to_the_trash() {
     });
 }
 
+// ---------------- 生成 strm ----------------
+
+#[test]
+fn strm_follows_what_is_really_in_the_cloud() {
+    let (url, net) = cloud(|c, _| (!c.form.is_empty()).then(hit)?);
+    let season = (1000 + "/T/剧/S01".len()).to_string();
+    let rows = [
+        // 115 给新传的改了名；同名的旧版还在，另有一份更早的
+        ("甲 S01E01.mkv", 1, "p1"),
+        ("甲 S01E01.old.mp4", 2, "p2"),
+        ("甲 S01E01(1).mkv", 9, "pc-new"),
+    ];
+    let rows = rows.map(|(n, t, pc)| {
+        let mut row = item(n, t);
+        row["pc"] = pc.into();
+        row
+    });
+    {
+        let mut net = net.lock().unwrap();
+        net.dirs.insert(season, rows.into());
+    }
+    let out = tempfile::tempdir().unwrap();
+    let dir = out.path().join("strm");
+    let settings = [
+        ("strm.enabled", "true"),
+        ("strm.dir", dir.to_str().unwrap()),
+        ("strm.url", "http://h:1"),
+        ("strm.root", "/T"),
+    ];
+    let files: [(&str, &[u8]); 3] = [
+        ("剧/S01/甲 S01E01.mkv", b"v"),
+        ("剧/S01/甲 S01E01.srt", b"sub"),
+        ("剧/tvshow.nfo", b"nfo"),
+    ];
+    let app = App::prepare(&files, &settings);
+    let mut app = app.start(&url);
+    // 输出目录还没挂上：不自己建，记着，挂上了自动补
+    app.expect("剧/S01/甲 S01E01.mkv", "已上传", "strm 没生成");
+    app.expect("剧/S01/甲 S01E01.mkv", "已上传", "旧版本已清 2 个");
+    assert!(!dir.exists(), "不该自己建输出目录");
+    fs::create_dir(&dir).unwrap();
+    let read = |name: &str| fs::read_to_string(dir.join(name)).unwrap_or_default();
+    let there = |name: &str| {
+        wait(|| match read(name) {
+            text if text.is_empty() => Err(format!("没有 {name}")),
+            text => Ok(text),
+        })
+    };
+    let strm = there("剧/S01/甲 S01E01(1).strm");
+    assert!(strm.ends_with("%20S01E01%281%29.mkv"), "{strm}");
+    assert!(strm.starts_with("http://h:1/static/http/h:1/False/%2FT%2F"));
+    assert!(!dir.join("剧/S01/甲 S01E01.strm").exists(), "旧版已经清了");
+    assert_eq!(there("剧/S01/甲 S01E01.srt"), "sub");
+    assert_eq!(there("剧/tvshow.nfo"), "nfo");
+    assert!(app.store.pending_strm().unwrap().is_empty());
+    // 字幕比视频来得晚，也要跟过去
+    write(
+        app.home.path().join("src/剧/S01/甲 S01E01.ass"),
+        b"late",
+        60,
+    );
+    assert_eq!(there("剧/S01/甲 S01E01.ass"), "late");
+    app.stop();
+}
+
+#[test]
+fn sweep_replaces_strm_in_nested_directories() {
+    let (url, net) = cloud(|_, _| None);
+    net.lock().unwrap().dirs.extend([
+        ("2000".into(), vec![json!({"cid": "2001", "n": "S01"})]),
+        (
+            "2001".into(),
+            vec![item("丁 S01E01.mkv", 9), item("丁 S01E01.HDR.mkv", 8)],
+        ),
+    ]);
+    let out = tempfile::tempdir().unwrap();
+    let old = out.path().join("T/老剧/S01/丁 S01E01.HDR.strm");
+    let new = old.with_file_name("丁 S01E01.strm");
+    write(
+        old.clone(),
+        "/mnt/T/老剧/S01/丁 S01E01.HDR.mkv".as_bytes(),
+        0,
+    );
+    let settings = [
+        ("strm.enabled", "true"),
+        ("strm.dir", out.path().to_str().unwrap()),
+        ("strm.encode", "raw"),
+        ("strm.path_prefix", "/mnt"),
+        ("paths.target_root", "/T/老剧"),
+    ];
+    let app = App::prepare(&[("x.mkv", b"x")], &settings);
+    app.store.set_dir_id("/T/老剧", 2000).unwrap();
+    let mut app = app.start(&url);
+    let text = wait(|| fs::read_to_string(&new).map_err(|e| e.to_string()));
+    assert_eq!(text, "/mnt/T/老剧/S01/丁 S01E01.mkv");
+    assert!(!old.exists());
+    app.stop();
+}
+
 // ---------------- 普通上传和通知 ----------------
 
 const UPLOAD: [(&str, &str); 6] = [
