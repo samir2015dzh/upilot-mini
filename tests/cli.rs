@@ -92,8 +92,10 @@ fn dry_run_uploads_and_notifies_nobody() {
     hook.set_nonblocking(true).unwrap();
     let extra = format!(
         "upload: {{mode: rapid_then_upload, delete_after_upload: true}}\n\
-         notify: {{enabled: true, on: both, url: 'http://{}'}}",
-        hook.local_addr().unwrap()
+         notify: {{enabled: true, on: both, url: 'http://{}'}}\n\
+         strm: {{enabled: true, dir: {}/tmp, url: 'http://h'}}",
+        hook.local_addr().unwrap(),
+        dir.display()
     );
     let mut c = command(dir, &["run", "--dry-run"], &extra);
     fs::write(dir.join("src/a.mkv"), "content").unwrap();
@@ -105,6 +107,7 @@ fn dry_run_uploads_and_notifies_nobody() {
     assert!(log.contains("分块上传完成：a.mkv"), "{log}");
     assert!(dir.join("src/a.mkv").exists(), "dry-run 删了真文件：{log}");
     assert!(hook.accept().is_err(), "dry-run 发了通知");
+    assert!(!dir.join("tmp/T").exists(), "dry-run 生成了 strm");
 }
 
 #[test]

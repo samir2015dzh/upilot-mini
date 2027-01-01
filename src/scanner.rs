@@ -15,6 +15,7 @@ use crate::cloud::base_name;
 use crate::config::ScanSettings;
 use crate::episode::splitext;
 use crate::store::{FileStat, ScanBatch, Store};
+use crate::strm::just_written;
 use crate::watch::Watch;
 
 const LOG: &str = "upilot.scan";
@@ -82,6 +83,8 @@ pub struct Scanner {
     /// 里面还有文件没写完的目录，下一轮接着看
     unsettled: HashSet<Rc<str>>,
     told: bool,
+    /// 看到的字幕、图片、nfo（`ScanSettings::extra_suffixes`），由调用方取走
+    pub extras: HashSet<String>,
 }
 
 /// 一轮扫描攒下的东西。
@@ -198,6 +201,7 @@ impl Scanner {
         };
         let cfg = &self.cfg;
         let (mut subdirs, mut names, mut files) = (Vec::new(), HashSet::new(), Vec::new());
+        let mut extras = Vec::new();
         let mut settled = true;
         for entry in entries.flatten() {
             let name = match entry.file_name().into_string() {
@@ -243,9 +247,28 @@ impl Scanner {
                     files.push(file_stat(path, &md));
                 }
             }
+            if cfg.extra_suffixes.contains(&ext) {
+                extras.push(name.clone());
+            }
             names.insert(name);
         }
         stack.extend(subdirs.into_iter().rev());
+
+        let writing = |name: &str| {
+            let mut sidecars = SIDECAR_SUFFIXES.iter();
+            sidecars.any(|sfx| names.contains(&format!("{name}{sfx}")))
+        };
+        for name in extras {
+            let path = join(dir, &name);
+            let Ok(mtime) = fs::metadata(&path).and_then(|md| md.modified()) else {
+                continue;
+            };
+            if writing(&name) || just_written(mtime) {
+                settled = false; // 下一轮再看
+            } else {
+                self.extras.insert(path);
+            }
+        }
 
         let known = store.lookup(&files)?;
         for (file, rec) in files.into_iter().zip(known) {
@@ -274,10 +297,7 @@ impl Scanner {
                 continue;
             }
             let name = base_name(&path);
-            if SIDECAR_SUFFIXES
-                .iter()
-                .any(|sfx| names.contains(&format!("{name}{sfx}")))
-            {
+            if writing(name) {
                 settled = false;
                 debug!(target: LOG, "还在下载（旁边有控制文件），暂不推进稳定计数：{name}");
                 continue;

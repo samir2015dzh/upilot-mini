@@ -85,6 +85,9 @@ pub fn run(
         // 模拟的命中并没有真的传上去，绝不能照设置删掉源文件
         upload.delete_after &= !dry_run;
         upload.notify.enabled &= !dry_run;
+        if dry_run {
+            upload.strm.disable();
+        }
         upload
     };
     if dry_run {
@@ -174,6 +177,8 @@ pub fn run(
 
         let mut round = || -> crate::error::Result<()> {
             scanner.scan(&store, &scan, scan_now)?;
+            uploader.retry_strm()?;
+            uploader.copy_extras(&mut scanner.extras);
             {
                 let mut s = control.state();
                 s.rounds += 1;

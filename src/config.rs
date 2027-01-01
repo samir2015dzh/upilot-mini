@@ -13,6 +13,7 @@ use fancy_regex::Regex;
 
 use crate::episode::TitleMatch;
 use crate::notify::NotifySettings;
+use crate::strm::StrmSettings;
 use crate::value::{Dig, Map, Value};
 use crate::yaml;
 
@@ -260,6 +261,12 @@ impl Config {
         self.root.dig(key).map(split_list).unwrap_or_default()
     }
 
+    /// 列表类设置的默认值，不管用户改成了什么。
+    pub(crate) fn default_list(key: &str) -> Vec<String> {
+        let list = SETTINGS.dig("defaults").and_then(|d| d.dig(key));
+        list.map(split_list).unwrap_or_default()
+    }
+
     /// 启动时要打出来的提醒（监控目录还不在、还没填 cookie 等）。
     pub fn warnings(&self) -> Vec<String> {
         self.inspect().1
@@ -301,6 +308,9 @@ impl Config {
             warnings.push(
                 "还没有 115 登录凭证（p115.cookie 为空）。可以在面板里粘贴，或设置环境变量 P115_COOKIE。".into(),
             );
+        }
+        if let Some(why) = StrmSettings::new(self).problem() {
+            warnings.push(format!("生成 strm 已开启，但{why}"));
         }
         (errors, warnings)
     }
@@ -404,6 +414,8 @@ pub struct ScanSettings {
     /// 空 = 不过滤
     pub include_suffixes: HashSet<String>,
     pub exclude_dirs: Vec<String>,
+    /// 不上传、但要复制到 strm 目录的字幕、图片、nfo
+    pub extra_suffixes: HashSet<String>,
     pub stable_rounds: i64,
     pub min_bytes: f64,
     pub interval_seconds: u64,
@@ -419,6 +431,7 @@ impl ScanSettings {
             ignore_suffixes: lower("scan.ignore_suffixes"),
             include_suffixes: lower("scan.include_suffixes"),
             exclude_dirs: dirs.filter(|d| !d.is_empty()).collect(),
+            extra_suffixes: StrmSettings::new(cfg).extras(),
             stable_rounds: cfg.integer("scan.stable_rounds"),
             min_bytes: cfg.number("scan.min_size_mb") * MIB,
             interval_seconds: cfg.integer("scan.interval_seconds").max(2) as u64,
@@ -464,6 +477,7 @@ pub struct UploadSettings {
     pub part_size: u64,
     pub oss_endpoint: String,
     pub notify: NotifySettings,
+    pub strm: StrmSettings,
 }
 
 impl UploadSettings {
@@ -510,6 +524,7 @@ impl UploadSettings {
             part_size: cfg.integer("upload.partsize_mb").clamp(1, 5 * 1024) as u64 * 1024 * 1024,
             oss_endpoint: cfg.text("upload.oss_endpoint"),
             notify: NotifySettings::new(cfg),
+            strm: StrmSettings::new(cfg),
         }
     }
 

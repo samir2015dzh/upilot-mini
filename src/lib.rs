@@ -22,6 +22,7 @@ pub mod scanner;
 pub mod service;
 pub mod settings;
 pub mod store;
+pub mod strm;
 pub mod uploader;
 pub mod value;
 mod watch;

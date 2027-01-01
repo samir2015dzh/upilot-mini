@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -111,6 +111,8 @@ pub struct Uploader {
     /// 洗版移进回收站的文件 id。从列目录到删完一直锁着：上传后的清理和巡检各看各的列表，
     /// 判断又不一样时，会把同一集的两份都删掉
     pub(crate) trashed: Mutex<HashSet<String>>,
+    /// 正在后台复制字幕、海报
+    pub(crate) copying: AtomicBool,
 }
 
 /// 把等待秒数说成人话。
@@ -154,6 +156,7 @@ impl Uploader {
             shared: Mutex::default(),
             wake: Condvar::new(),
             trashed: Mutex::default(),
+            copying: AtomicBool::default(),
         });
         up.configure(cfg);
         up
@@ -778,8 +781,11 @@ impl Uploader {
             Via::Rapid => info!(target: LOG, "秒传命中：{name} → {dir}（未消耗上行流量）"),
             Via::Upload => info!(target: LOG, "分块上传完成：{name} → {dir}"),
         }
+        let cloud_path = format!("{}/{name}", dir.trim_end_matches('/'));
+        if let Err(e) = self.make_strm(path, &cloud_path) {
+            warn!(target: LOG, "strm 的结果没写进库（不影响上传）：{name}：{e}");
+        }
         if self.cfg().notify.wants(via) {
-            let cloud_path = format!("{}/{name}", dir.trim_end_matches('/'));
             let mut s = self.shared();
             s.notes.push_back((path.into(), cloud_path, via));
             self.wake.notify_all();

@@ -295,6 +295,11 @@ fn handle(stream: TcpStream, peer: IpAddr, handler: &impl Fn(&mut Request) -> Re
 
 /// 解 `%XX` 和 `+`。
 fn decode(s: &str) -> String {
+    unquote(&s.replace('+', " "))
+}
+
+/// 解开 `%XX`。
+pub fn unquote(s: &str) -> String {
     let hex = |b: Option<&u8>| b.and_then(|b| char::from(*b).to_digit(16));
     let mut out = Vec::with_capacity(s.len());
     let mut rest = s.as_bytes();
@@ -305,7 +310,6 @@ fn decode(s: &str) -> String {
                 out.push((hi * 16 + lo) as u8);
                 rest = tail.get(2..).unwrap_or_default();
             }
-            (b'+', ..) => out.push(b' '),
             _ => out.push(b),
         }
     }

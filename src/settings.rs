@@ -2,7 +2,9 @@
 
 use serde_json::json;
 
+use crate::cloud::normalize_cloud_path;
 use crate::config::{Config, find_field, groups, is_on, options, split_list};
+use crate::strm::StrmSettings;
 use crate::value::{Dig, Map, Value};
 
 const MASK: &str = "••••••••";
@@ -165,8 +167,21 @@ fn form_field(cfg: &Config, field: &Value) -> Value {
         "notify.url" if cfg.flag("notify.enabled") && cfg.text(&key).is_empty() => {
             "通知已启用但未填写地址，目前不会发送"
         }
+        "strm.enabled" => match StrmSettings::new(cfg).problem() {
+            Some(why) => return noted(item, &why),
+            None => return item,
+        },
+        "strm.url" if !cfg.text(&key).is_empty() => {
+            let (strm, root) = (StrmSettings::new(cfg), cfg.text("paths.target_root"));
+            let example = normalize_cloud_path(&format!("{root}/剧名/S01E01.mkv"));
+            return noted(item, &format!("生成的内容示例：{}", strm.link(&example)));
+        }
         _ => return item,
     };
+    noted(item, note)
+}
+
+fn noted(mut item: Value, note: &str) -> Value {
     item["note"] = note.into();
     item
 }

@@ -46,6 +46,14 @@ defaults:
     on: "rapid_hit"
     timeout: 20
     retries: 2
+  strm:
+    enabled: false
+    dir: "/media/strm"
+    root: ""
+    url: ""
+    path_prefix: ""
+    encode: "all"
+    extra_suffixes: [".nfo", ".jpg", ".jpeg", ".png", ".webp", ".srt", ".ass", ".ssa", ".sub", ".idx", ".sup", ".vtt"]
   state:
     db: "/config/state.db"
   http:
@@ -152,6 +160,23 @@ groups:
       - {key: "notify.timeout", label: "超时", type: "float", unit: "秒", min: 1, max: 120, advanced: true,
          hint: "超时同样视为已送达，不会重复发送"}
       - {key: "notify.retries", label: "失败重试", type: "int", unit: "次", min: 0, max: 5, advanced: true}
+  - title: 生成 strm
+    fields:
+      - {key: "strm.enabled", label: "生成 strm", type: "bool",
+         hint: "文件进入 115 后直接在本地生成 strm，不用再经过 symedia。只对开启之后传完的文件生效"}
+      - {key: "strm.dir", label: "输出目录", type: "text", placeholder: "/media/strm",
+         hint: "容器内的路径，需先在 compose 中挂载为可写，且不能放在监控目录里面"}
+      - {key: "strm.url", label: "链接开头", type: "text", placeholder: "http://192.168.1.2:19798",
+         hint: "CloudDrive2 只填协议、主机和端口，播放设备要能访问；也可以照抄现有 strm 里 115 路径之前的部分"}
+      - {key: "strm.path_prefix", label: "115 挂载名", type: "text", placeholder: "/115open",
+         hint: "CloudDrive2 里 115 所在的目录，写在 115 路径前面"}
+      - {key: "strm.root", label: "省略的 115 目录", type: "text", placeholder: "/UPILOT-mini",
+         hint: "可选。输出目录里不再重复这一段；留空则完整保留 115 的目录结构"}
+      - {key: "strm.extra_suffixes", label: "一起复制的文件", type: "list",
+         hint: "视频旁边的字幕、nfo、海报，复制到 strm 所在目录；留空则不复制"}
+      - {key: "strm.encode", label: "路径写法", type: "select", advanced: true,
+         options: {all: "全部编码（CloudDrive2）", path: "编码但保留斜杠", raw: "原样（挂载路径、Alist）"},
+         hint: "写成本机挂载路径时选「原样」，链接开头留空，挂载位置填在「115 挂载名」"}
   - title: 网页面板
     fields:
       - {key: "http.enabled", label: "启用网页面板", type: "bool", restart: true,
